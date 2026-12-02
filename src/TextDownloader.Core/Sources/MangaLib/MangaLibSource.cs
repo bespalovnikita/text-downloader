@@ -49,7 +49,7 @@ public sealed class MangaLibSource : IBookStorySource
     public Uri NormalizeToFirstPage(Uri uri) => new(Site, "ru/manga/" + (GetTitleSlug(uri)
         ?? throw new ArgumentException("Укажите ссылку на произведение MangaLib.")));
     public StorySourceInfo Describe(Uri uri) => new("MangaLib");
-    public string DescribePreview(StoryPage page) => "Открытые главы будут сохранены в архив CBZ.";
+    public string DescribePreview(StoryPage page) => "Открытые главы будут сохранены в EPUB с оглавлением и в CBZ.";
 
     public async Task<StoryPage> GetPageAsync(Uri uri, bool confirmAdult, CancellationToken cancellationToken)
     {
@@ -104,7 +104,7 @@ public sealed class MangaLibSource : IBookStorySource
             comicChapters.Add(new ComicChapter(chapter.Title, ReaderUrl(titleUrl, chapter), Array.AsReadOnly(pages)));
         }
 
-        progress?.Report(new DownloadProgress(completed, completed, "Страницы проверены. Подготавливаем архив CBZ."));
+        progress?.Report(new DownloadProgress(completed, completed, "Страницы проверены. Подготавливаем EPUB и CBZ."));
         return new BookDocument(title.Name, title.Author, titleUrl, [], completed)
         {
             ComicChapters = comicChapters.AsReadOnly()

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Xml.Linq;
 using TextDownloader.Core;
@@ -11,6 +12,7 @@ internal static class ChapterExportTests
     private static readonly XNamespace Ncx = "http://www.daisy.org/z3986/2005/ncx/";
     private static readonly XNamespace Fb = "http://www.gribuser.ru/xml/fictionbook/2.0";
     private static readonly XNamespace Link = "http://www.w3.org/1999/xlink";
+    private static readonly XNamespace Container = "urn:oasis:names:tc:opendocument:xmlns:container";
 
     public static async Task RunAsync()
     {
@@ -19,6 +21,125 @@ internal static class ChapterExportTests
         await LegacyContinuousTextAsync();
         await InvalidChapterModelsAsync();
     }
+
+    internal static async Task VerifyComicExportsAsync(IReadOnlyList<string> paths, BookDocument book,
+        IReadOnlyList<(string MediaType, byte[] Bytes)> images)
+    {
+        Equal(new[] { ".epub", ".cbz" }, paths.Select(Path.GetExtension), "The comic must produce both EPUB and CBZ.");
+        Check(Path.ChangeExtension(paths[0], null) == Path.ChangeExtension(paths[1], null),
+            "The two comic files have different name stems.");
+        await VerifyComicEpubAsync(paths[0], book, images);
+        await VerifyComicCbzAsync(paths[1], book.ComicChapters!, images);
+    }
+
+    private static async Task VerifyComicEpubAsync(string path, BookDocument book,
+        IReadOnlyList<(string MediaType, byte[] Bytes)> images)
+    {
+        var chapters = book.ComicChapters ?? throw new InvalidOperationException("The EPUB fixture has no comic chapters.");
+        using var zip = ZipFile.OpenRead(path);
+        Check(zip.Entries[0].FullName == "mimetype", "EPUB mimetype is not first.");
+        using (var stream = File.OpenRead(path))
+        {
+            stream.Position = 8;
+            Check(stream.ReadByte() == 0 && stream.ReadByte() == 0, "EPUB mimetype was compressed.");
+        }
+        using (var mime = new StreamReader(zip.Entries[0].Open()))
+            Check(await mime.ReadToEndAsync() == "application/epub+zip", "The comic EPUB has the wrong mimetype.");
+        var root = Read(zip, "META-INF/container.xml").Descendants(Container + "rootfile").Single();
+        Check(root.Attribute("full-path")?.Value == "EPUB/package.opf" &&
+            root.Attribute("media-type")?.Value == "application/oebps-package+xml", "The package is missing from the EPUB container.");
+
+        XDocument package = Read(zip, "EPUB/package.opf");
+        Check(package.Root is { } packageRoot && packageRoot.Name == Opf + "package" && packageRoot.Attribute("version")?.Value == "3.0",
+            "The comic does not have an EPUB 3 package.");
+        Check(package.Descendants(Dc + "title").Single().Value == book.Title &&
+            package.Descendants(Dc + "source").Single().Value == book.SourceUrl.AbsoluteUri, "The comic EPUB metadata changed.");
+        var manifest = package.Descendants(Opf + "item").ToDictionary(item => item.Attribute("id")!.Value);
+        var resources = manifest.Values.ToDictionary(item => item.Attribute("href")!.Value);
+        foreach (var resource in resources.Keys)
+            Check(zip.GetEntry("EPUB/" + resource) is not null, "Manifest resource is missing: " + resource);
+        string[] chapterIds = Enumerable.Range(1, chapters.Count)
+            .Select(number => "chapter" + number.ToString("D4", CultureInfo.InvariantCulture)).ToArray();
+        string[] chapterHrefs = chapterIds.Select(id => id + ".xhtml").ToArray();
+        Equal(new[] { "title", "nav" }.Concat(chapterIds),
+            package.Descendants(Opf + "itemref").Select(item => item.Attribute("idref")!.Value), "The comic EPUB reading order changed.");
+        Check(manifest["nav"].Attribute("properties")?.Value == "nav", "The EPUB navigation document is not declared.");
+        var nav = Read(zip, "EPUB/nav.xhtml").Descendants(Html + "nav").Single();
+        Check(nav.Attribute(Epub + "type")?.Value == "toc", "The comic navigation has no EPUB TOC.");
+        var links = nav.Descendants(Html + "a").ToArray();
+        Equal(chapterHrefs, links.Select(link => link.Attribute("href")?.Value), "The TOC does not link to chapters in their reading order.");
+        Equal(chapters.Select(chapter => chapter.Title), links.Select(link => link.Value), "The TOC lost the chapter names.");
+        var ncx = Read(zip, "EPUB/toc.ncx");
+        Equal(chapterHrefs, ncx.Descendants(Ncx + "content").Select(item => item.Attribute("src")?.Value),
+            "NCX navigation does not match the EPUB TOC.");
+        Check(images.Count == book.PageCount &&
+            resources.Values.Count(item => item.Attribute("media-type")?.Value.StartsWith("image/", StringComparison.Ordinal) == true) == images.Count,
+            "The EPUB must declare exactly one image resource for each comic page.");
+
+        int imageIndex = 0;
+        for (int chapterIndex = 0; chapterIndex < chapters.Count; chapterIndex++)
+        {
+            var chapter = chapters[chapterIndex];
+            string href = chapterHrefs[chapterIndex];
+            Check(manifest[chapterIds[chapterIndex]].Attribute("href")?.Value == href &&
+                resources[href].Attribute("media-type")?.Value == "application/xhtml+xml", "A comic chapter does not have an XHTML spine resource.");
+            var page = Read(zip, "EPUB/" + href);
+            Check(page.Descendants(Html + "h1").Single().Value == chapter.Title &&
+                page.Descendants(Html + "a").Any(link => link.Attribute("href")?.Value == chapter.SourceUrl.AbsoluteUri),
+                "The comic chapter lost its heading or source link.");
+            var references = page.Descendants(Html + "img").Select(element => element.Attribute("src")!.Value).ToArray();
+            Check(references.Length == chapter.Pages.Count, "A comic chapter gained or lost a page.");
+            for (int pageIndex = 0; pageIndex < references.Length; pageIndex++)
+            {
+                var (mediaType, expectedBytes) = images[imageIndex++];
+                string imageHref = "images/" + chapterIds[chapterIndex] + "/" +
+                    (pageIndex + 1).ToString("D6", CultureInfo.InvariantCulture) + ImageExtension(mediaType);
+                Check(references[pageIndex] == imageHref &&
+                    resources[imageHref].Attribute("media-type")?.Value == mediaType,
+                    "Comic pages are missing, misordered or declared with the wrong media type.");
+                await VerifyImageBytesAsync(zip.GetEntry("EPUB/" + imageHref)!, expectedBytes);
+            }
+        }
+        Check(imageIndex == images.Count, "The EPUB did not include all expected images.");
+    }
+
+    private static async Task VerifyComicCbzAsync(string path, IReadOnlyList<ComicChapter> chapters,
+        IReadOnlyList<(string MediaType, byte[] Bytes)> images)
+    {
+        using var zip = ZipFile.OpenRead(path);
+        Check(zip.Entries.Count == images.Count, "The CBZ gained or lost a page.");
+        int imageIndex = 0;
+        for (int chapterIndex = 0; chapterIndex < chapters.Count; chapterIndex++)
+        {
+            string directory = (chapterIndex + 1).ToString("D4", CultureInfo.InvariantCulture);
+            for (int pageIndex = 0; pageIndex < chapters[chapterIndex].Pages.Count; pageIndex++)
+            {
+                var (mediaType, expectedBytes) = images[imageIndex];
+                string pathInArchive = directory + "/" +
+                    (pageIndex + 1).ToString("D6", CultureInfo.InvariantCulture) + ImageExtension(mediaType);
+                var entry = zip.Entries[imageIndex++];
+                Check(entry.FullName == pathInArchive, "The CBZ page order or image file extension changed.");
+                await VerifyImageBytesAsync(entry, expectedBytes);
+            }
+        }
+        Check(imageIndex == images.Count, "The CBZ did not include all expected images.");
+    }
+
+    private static async Task VerifyImageBytesAsync(ZipArchiveEntry entry, byte[] expected)
+    {
+        using var image = entry.Open();
+        using var bytes = new MemoryStream();
+        await image.CopyToAsync(bytes);
+        Equal(expected, bytes.ToArray(), "The archive altered image bytes for " + entry.FullName);
+    }
+
+    private static string ImageExtension(string mediaType) => mediaType switch
+    {
+        "image/jpeg" => ".jpg",
+        "image/png" => ".png",
+        "image/webp" => ".webp",
+        _ => throw new InvalidOperationException("Unexpected fixture image type: " + mediaType),
+    };
 
     private static BookDocument Book()
     {
