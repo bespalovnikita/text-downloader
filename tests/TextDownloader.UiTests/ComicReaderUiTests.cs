@@ -13,12 +13,13 @@ internal static class ComicReaderUiTests
         string archivePath = Path.Combine(root, "Тестовый комикс.cbz");
         string profile = Path.Combine(root, "profile");
         byte[] frame = Convert.FromBase64String("UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoBAAIAAUAmJaACdLoAA5gA/vW4f/wG6+LaZf/k2X/k2X/k2X/JOAAA");
+        byte[] shortFrame = Convert.FromBase64String("UklGRh4AAABXRUJQVlA4TBEAAAAvG0AAAAdQ0C7VvP+BiOh/AAA=");
         using (var zip = ZipFile.Open(archivePath, ZipArchiveMode.Create))
         {
             for (int page = 1; page <= 3; page++)
             {
                 using var output = zip.CreateEntry($"001/{page:D3}.webp").Open();
-                output.Write(frame);
+                output.Write(page == 3 ? shortFrame : frame);
             }
         }
 
@@ -40,6 +41,11 @@ internal static class ComicReaderUiTests
             zoom.SelectedIndex = 2;
             await UntilAsync(() => canvas.Width > scroll.ViewportWidth + 1 && CurrentPage(first) == "Страница 2 из 3",
                 "Zoom did not preserve the selected page.");
+            next.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await UntilAsync(() => CurrentPage(first) == "Страница 3 из 3" && HasPixels(first, 28),
+                "The short final page did not remain reachable after decoding.");
+            ((Button)first.FindName("PreviousPage")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await UntilAsync(() => CurrentPage(first) == "Страница 2 из 3", "The Previous button did not return to the second CBZ page.");
         }
         finally { first.Close(); }
 
@@ -59,9 +65,9 @@ internal static class ComicReaderUiTests
 
     private static string CurrentPage(Window window) => ((TextBlock)window.FindName("PageStatus")).Text;
 
-    private static bool HasPixels(Window window) => ((Canvas)window.FindName("PagesCanvas")).Children.OfType<Border>()
+    private static bool HasPixels(Window window, int width = 1) => ((Canvas)window.FindName("PagesCanvas")).Children.OfType<Border>()
         .Select(border => border.Child).OfType<StackPanel>().SelectMany(stack => stack.Children.OfType<Image>())
-        .Any(image => image.Source is BitmapSource { PixelWidth: 1, PixelHeight: 2, IsFrozen: true });
+        .Any(image => image.Source is BitmapSource { PixelHeight: 2, IsFrozen: true } bitmap && bitmap.PixelWidth == width);
 
     private static Task UntilAsync(Func<bool> check, string message) => UntilAsync(() => Task.FromResult(check()), message);
 

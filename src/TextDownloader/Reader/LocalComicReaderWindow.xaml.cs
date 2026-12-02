@@ -102,14 +102,14 @@ internal sealed partial class LocalComicReaderWindow : Window
 
     private void OnViewportSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (_archive is not null && !_layingOut && e.WidthChanged) Reflow(CurrentPosition());
+        if (_archive is not null && !_layingOut && (e.WidthChanged || e.HeightChanged)) Reflow(CurrentPosition());
         ScheduleRefresh();
     }
 
     private void OnScrollChanged(object sender, ScrollChangedEventArgs e)
     {
         if (_archive is null || _layingOut) return;
-        if (e.ViewportWidthChange != 0) Reflow(CurrentPosition());
+        if (e.ViewportWidthChange != 0 || e.ViewportHeightChange != 0) Reflow(CurrentPosition());
         ScheduleRefresh();
         if (e.VerticalChange != 0)
         {
@@ -140,7 +140,8 @@ internal sealed partial class LocalComicReaderWindow : Window
             _offsets[0] = 0;
             for (int index = 0; index < _aspects.Length; index++)
                 _offsets[index + 1] = _offsets[index] + GetPageHeight(index) + PageGap;
-            PagesCanvas.Height = _offsets[^1];
+            // Leave enough space to position a short final page at the top of the viewport.
+            PagesCanvas.Height = Math.Max(_offsets[^1], _offsets[^2] + ComicScroll.ViewportHeight);
             foreach (var (index, view) in _visible) LayoutPage(index, view);
             ComicScroll.UpdateLayout();
             ComicScroll.ScrollToVerticalOffset(_offsets[anchor.Index] + GetPageHeight(anchor.Index) * anchor.Fraction);
