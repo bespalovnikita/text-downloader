@@ -4,6 +4,8 @@ namespace TextDownloader.Core;
 
 public enum BookFormat { Epub, Fb2, Both }
 
+public enum ComicExportMode { SingleBook, ByVolume, ByChapter }
+
 public sealed record StoryPage(Uri Url, int Number, string Title, string? Author,
     string Fragment, Uri? NextUrl, int? TotalPages)
 {
@@ -15,7 +17,19 @@ public sealed record BookChapter(string Title, Uri SourceUrl, IReadOnlyList<stri
 
 public sealed record ComicPage(string FilePath, string MediaType, long Length, string Sha256);
 
-public sealed record ComicChapter(string Title, Uri SourceUrl, IReadOnlyList<ComicPage> Pages);
+public sealed record ComicChapter(string Title, Uri SourceUrl, IReadOnlyList<ComicPage> Pages)
+{
+    public string? Volume { get; init; }
+    public string? Number { get; init; }
+}
+
+public sealed record ComicCatalog(string Title, IReadOnlyList<ComicCatalogChapter> Chapters)
+{
+    public IReadOnlyList<string>? DefaultChapterIds { get; init; }
+}
+
+public sealed record ComicCatalogChapter(string Id, string Title, string? Volume, string? Number,
+    Uri SourceUrl, bool IsAvailable);
 
 public sealed record BookDocument(string Title, string? Author, Uri SourceUrl,
     IReadOnlyList<string> Paragraphs, int PageCount)
@@ -23,6 +37,7 @@ public sealed record BookDocument(string Title, string? Author, Uri SourceUrl,
     /// <summary>Ordered logical chapters; null represents a story without separate chapters.</summary>
     public IReadOnlyList<BookChapter>? Chapters { get; init; }
     public IReadOnlyList<ComicChapter>? ComicChapters { get; init; }
+    public string? ComicTitle { get; init; }
 }
 
 public enum DownloadLogLevel { Detail, Information, Warning, Error }
@@ -37,7 +52,10 @@ public sealed record DownloadProgress(int CompletedPages, int? TotalPages, strin
 
 public sealed record DownloadCheckpoint(Uri AttemptStartUrl, Uri? LastSuccessfulPageUrl, Uri? PendingPageUrl);
 
-public sealed record DownloadRecovery(DownloadCheckpoint? Checkpoint, Uri? ReplacementPageUrl);
+public sealed record DownloadRecovery(DownloadCheckpoint? Checkpoint, Uri? ReplacementPageUrl)
+{
+    public IReadOnlyList<string>? ComicChapterIds { get; init; }
+}
 
 public sealed class AgeConfirmationRequiredException : Exception
 {

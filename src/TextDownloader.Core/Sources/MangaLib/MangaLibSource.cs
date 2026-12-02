@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 namespace TextDownloader.Core;
 
 /// <summary>Reads open MangaLib chapters and caches their images for comic book export.</summary>
-public sealed class MangaLibSource : IBookStorySource
+public sealed class MangaLibSource : IComicStorySource
 {
     private static readonly Uri Site = new("https://mangalib.me/");
     private static readonly Uri Api = new("https://api.cdnlibs.org/");
@@ -56,10 +56,22 @@ public sealed class MangaLibSource : IBookStorySource
         Uri titleUrl = NormalizeToFirstPage(uri);
         string slug = GetTitleSlug(titleUrl)!;
         Title title = await GetTitleAsync(slug, confirmAdult, cancellationToken).ConfigureAwait(false);
-        var (chapters, closed) = await GetChaptersAsync(slug, cancellationToken).ConfigureAwait(false);
-        string description = AccessSummary(chapters.Length, closed);
+        Chapter[] chapters = await GetChaptersAsync(slug, cancellationToken).ConfigureAwait(false);
+        int closed = chapters.Count(chapter => !chapter.IsAvailable);
+        string description = AccessSummary(chapters.Length - closed, closed);
         if (title.Summary.Length > 0) description += "\n\n" + title.Summary;
         return new StoryPage(titleUrl, 1, title.Name, title.Author, description, null, null);
+    }
+
+    public async Task<ComicCatalog> GetComicCatalogAsync(Uri url, bool confirmAdult, CancellationToken token)
+    {
+        Uri titleUrl = NormalizeToFirstPage(url);
+        string slug = GetTitleSlug(titleUrl)!;
+        Title title = await GetTitleAsync(slug, confirmAdult, token).ConfigureAwait(false);
+        Chapter[] chapters = await GetChaptersAsync(slug, token).ConfigureAwait(false);
+        return new ComicCatalog(title.Name, Array.AsReadOnly(chapters.Select(chapter => new ComicCatalogChapter(
+            chapter.SelectionId, chapter.Title, chapter.Volume, chapter.Number, ReaderUrl(titleUrl, chapter),
+            chapter.IsAvailable)).ToArray()));
     }
 
     public async Task<BookDocument> DownloadBookAsync(Uri url, bool confirmAdult, bool refresh, string cacheDirectory,
@@ -69,19 +81,41 @@ public sealed class MangaLibSource : IBookStorySource
         string slug = GetTitleSlug(titleUrl)!;
         progress?.Report(new DownloadProgress(0, null, "Читаем список глав MangaLib…"));
         Title title = await GetTitleAsync(slug, confirmAdult, cancellationToken).ConfigureAwait(false);
-        var (chapters, closed) = await GetChaptersAsync(slug, cancellationToken).ConfigureAwait(false);
+        Chapter[] catalog = await GetChaptersAsync(slug, cancellationToken).ConfigureAwait(false);
+        Chapter[] available = catalog.Where(chapter => chapter.IsAvailable).ToArray();
+        Chapter[] chapters = available;
+        Uri[][]? selectedImages = null;
+        if (recovery?.ComicChapterIds is { } selection)
+        {
+            var ids = selection.ToHashSet(StringComparer.Ordinal);
+            chapters = available.Where(chapter => ids.Contains(chapter.SelectionId)).ToArray();
+            if (ids.Count == 0 || ids.Count != selection.Count || chapters.Length != ids.Count)
+                throw new InvalidDataException("Одна или несколько выбранных глав MangaLib недоступны.");
+
+            selectedImages = new Uri[chapters.Length][];
+            for (int index = 0; index < chapters.Length; index++)
+            {
+                progress?.Report(new DownloadProgress(0, null,
+                    $"Проверяем выбранную главу {index + 1} из {chapters.Length}…"));
+                selectedImages[index] = await GetImagesAsync(slug, title, chapters[index], cancellationToken).ConfigureAwait(false);
+            }
+        }
         if (chapters.Length == 0) throw new InvalidDataException("У произведения MangaLib нет открытых глав.");
-        progress?.Report(new DownloadProgress(0, null, AccessSummary(chapters.Length, closed)));
+        progress?.Report(new DownloadProgress(0, null, selectedImages is null
+            ? AccessSummary(available.Length, catalog.Length - available.Length)
+            : $"Выбранных глав: {chapters.Length}."));
 
         string cache = StoryCacheLayout.MangaLib(Path.GetFullPath(cacheDirectory), titleUrl);
         var comicChapters = new List<ComicChapter>(chapters.Length);
         int completed = 0;
         bool useCache = !refresh;
-        foreach (Chapter chapter in chapters)
+        for (int index = 0; index < chapters.Length; index++)
         {
+            Chapter chapter = chapters[index];
             progress?.Report(new DownloadProgress(completed, null, $"Получаем список страниц · {chapter.Title}"));
-            Uri[] imageUrls = await GetImagesAsync(slug, title, chapter, cancellationToken).ConfigureAwait(false);
-            int? total = comicChapters.Count == chapters.Length - 1 ? completed + imageUrls.Length : null;
+            Uri[] imageUrls = selectedImages?[index] ??
+                await GetImagesAsync(slug, title, chapter, cancellationToken).ConfigureAwait(false);
+            int? total = index == chapters.Length - 1 ? completed + imageUrls.Length : null;
             string chapterCache = Path.Combine(cache, chapter.Id.ToString(CultureInfo.InvariantCulture));
             var pages = new ComicPage[imageUrls.Length];
             for (int i = 0; i < pages.Length; i++)
@@ -101,13 +135,18 @@ public sealed class MangaLibSource : IBookStorySource
                 progress?.Report(new DownloadProgress(completed, total,
                     $"{chapter.Title} · страница {i + 1} из {pages.Length} {(cached ? "из кеша" : "загружена")}"));
             }
-            comicChapters.Add(new ComicChapter(chapter.Title, ReaderUrl(titleUrl, chapter), Array.AsReadOnly(pages)));
+            comicChapters.Add(new ComicChapter(chapter.Title, ReaderUrl(titleUrl, chapter), Array.AsReadOnly(pages))
+            {
+                Volume = chapter.Volume,
+                Number = chapter.Number
+            });
         }
 
         progress?.Report(new DownloadProgress(completed, completed, "Страницы проверены. Подготавливаем EPUB и CBZ."));
         return new BookDocument(title.Name, title.Author, titleUrl, [], completed)
         {
-            ComicChapters = comicChapters.AsReadOnly()
+            ComicChapters = comicChapters.AsReadOnly(),
+            ComicTitle = title.Name
         };
     }
 
@@ -136,7 +175,7 @@ public sealed class MangaLibSource : IBookStorySource
         return new Title(id, actualSlug, title, author is { Length: > 0 } ? author : null, summary.ToString().Trim());
     }
 
-    private async Task<(Chapter[] Chapters, int Closed)> GetChaptersAsync(string slug, CancellationToken token)
+    private async Task<Chapter[]> GetChaptersAsync(string slug, CancellationToken token)
     {
         JsonElement data = await GetDataAsync(slug, "/chapters", token).ConfigureAwait(false);
         if (data.ValueKind != JsonValueKind.Array || data.GetArrayLength() > MaxChapters)
@@ -145,7 +184,6 @@ public sealed class MangaLibSource : IBookStorySource
         var chapters = new List<Chapter>();
         var coordinates = new HashSet<(decimal Volume, decimal Number)>();
         var ids = new HashSet<long>();
-        int closed = 0;
         foreach (JsonElement row in data.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
@@ -155,24 +193,20 @@ public sealed class MangaLibSource : IBookStorySource
             JsonElement branch = branches.EnumerateArray().Where(b => !IsClosed(b))
                 .OrderBy(b => Property(b, "branch_id").ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
                 .FirstOrDefault();
-            if (branch.ValueKind == JsonValueKind.Undefined)
-            {
-                closed++;
-                continue;
-            }
+            bool isAvailable = branch.ValueKind != JsonValueKind.Undefined;
 
             var (volume, volumeNumber) = ReadChapterNumber(row, "volume");
             var (number, chapterNumber) = ReadChapterNumber(row, "number");
-            long id = RequiredId(branch, "id");
+            long id = isAvailable ? RequiredId(branch, "id") : 0;
             long? branchId = Property(branch, "branch_id").ValueKind is JsonValueKind.Null or JsonValueKind.Undefined
                 ? null : RequiredId(branch, "branch_id");
-            if (!coordinates.Add((volumeNumber, chapterNumber)) || !ids.Add(id))
+            if (!coordinates.Add((volumeNumber, chapterNumber)) || (isAvailable && !ids.Add(id)))
                 throw new InvalidDataException("MangaLib вернул повторяющиеся главы.");
             string chapterTitle = $"Том {volume}, глава {number}";
             if (Text(row, "name") is { } name) chapterTitle += " · " + name;
-            chapters.Add(new Chapter(id, branchId, volume, number, volumeNumber, chapterNumber, chapterTitle));
+            chapters.Add(new Chapter(id, branchId, volume, number, volumeNumber, chapterNumber, chapterTitle, isAvailable));
         }
-        return (chapters.OrderBy(c => c.VolumeNumber).ThenBy(c => c.ChapterNumber).ToArray(), closed);
+        return chapters.OrderBy(c => c.VolumeNumber).ThenBy(c => c.ChapterNumber).ToArray();
     }
 
     private async Task<Uri[]> GetImagesAsync(string slug, Title title, Chapter chapter, CancellationToken token)
@@ -373,5 +407,9 @@ public sealed class MangaLibSource : IBookStorySource
 
     private sealed record Title(long Id, string Slug, string Name, string? Author, string Summary);
     private sealed record Chapter(long Id, long? BranchId, string Volume, string Number,
-        decimal VolumeNumber, decimal ChapterNumber, string Title);
+        decimal VolumeNumber, decimal ChapterNumber, string Title, bool IsAvailable)
+    {
+        public string SelectionId => VolumeNumber.ToString("G29", CultureInfo.InvariantCulture) + ":" +
+            ChapterNumber.ToString("G29", CultureInfo.InvariantCulture);
+    }
 }

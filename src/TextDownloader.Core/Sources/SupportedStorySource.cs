@@ -1,7 +1,7 @@
 namespace TextDownloader.Core;
 
 /// <summary>Routes URLs and recovery requests to the registered source adapters.</summary>
-public sealed class SupportedStorySource : IBookStorySource
+public sealed class SupportedStorySource : IComicStorySource
 {
     private readonly IStorySource[] _sources;
 
@@ -46,6 +46,11 @@ public sealed class SupportedStorySource : IBookStorySource
     public bool CanRecover(Uri uri) => _sources.Any(source => source.CanRecover(uri));
     public bool CanImportSavedPage(Uri uri) => _sources.Any(source => source.CanImportSavedPage(uri));
     public bool CanReadInBrowser(Uri uri) => _sources.Any(source => source.CanReadInBrowser(uri));
+    public bool CanListComicChapters(Uri uri) => _sources.OfType<IComicStorySource>().Any(source => source.CanListComicChapters(uri));
+    public Task<ComicCatalog> GetComicCatalogAsync(Uri uri, bool confirmAdult, CancellationToken token) =>
+        SourceFor(uri) is IComicStorySource source && source.CanListComicChapters(uri)
+            ? source.GetComicCatalogAsync(uri, confirmAdult, token)
+            : throw new ArgumentException("Для этого источника список глав недоступен.");
     public Uri NormalizeToFirstPage(Uri uri) => SourceFor(uri).NormalizeToFirstPage(uri);
     public int? GetPageNumber(Uri uri) => SourceFor(uri).GetPageNumber(uri);
     public Uri ValidatePageRoute(Uri first, Uri candidate, int? expectedNumber) =>

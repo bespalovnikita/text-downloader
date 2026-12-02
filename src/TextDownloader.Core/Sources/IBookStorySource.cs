@@ -13,6 +13,12 @@ public interface IBookStorySource : IStorySource
         IProgress<DownloadProgress>? progress, CancellationToken cancellationToken, DownloadRecovery? recovery = null);
 }
 
+public interface IComicStorySource : IBookStorySource
+{
+    bool CanListComicChapters(Uri url) => CanHandle(url);
+    Task<ComicCatalog> GetComicCatalogAsync(Uri url, bool confirmAdult, CancellationToken token);
+}
+
 /// <summary>A series whose parts can reuse the common page downloader and cache.</summary>
 internal interface IPagedBookSource : IStorySource
 {

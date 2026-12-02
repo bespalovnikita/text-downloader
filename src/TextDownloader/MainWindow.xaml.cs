@@ -65,8 +65,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             if (!Set(ref _selectedItem, value)) return;
             Changed(nameof(HasSelection));
             Changed(nameof(HasSelectedBook));
+            Changed(nameof(HasSelectedComic));
             Changed(nameof(CanCopySelectedUrl));
             Changed(nameof(CanRepeatSelected));
+            Changed(nameof(SupportsComicOptions));
             if (JournalSelectedOnly) JournalView.Refresh();
             RefreshPageRecovery();
             if (_initialized && !IsUpdating)
@@ -159,6 +161,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     public bool HasQueueItems => Items.Count > 0;
     public bool HasSelection => SelectedItem is not null;
     public bool HasSelectedBook => SelectedItem is { Files.Count: > 0 };
+    public bool HasSelectedComic => SelectedItem?.Files.Any(IsComicArchive) == true;
     public bool CanCopySelectedUrl => CanReceiveInput && HasSelection;
     public bool CanRepeatSelected => CanReceiveInput && CanEditSettings && HasSelection;
     public bool CanRemoveSelected => CanReceiveInput && QueueGrid.SelectedItems.Cast<QueueItem>().Any(item => item.Status != QueueStatus.Running);
@@ -330,7 +333,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             if (change.PropertyName == nameof(QueueItem.Status))
             {
                 NotifyQueueState();
-                if (SelectedItem == item) Changed(nameof(HasSelectedBook));
+                if (SelectedItem == item)
+                {
+                    Changed(nameof(HasSelectedBook));
+                    Changed(nameof(HasSelectedComic));
+                }
                 RefreshPageRecovery();
             }
             ScheduleSave();
@@ -431,7 +438,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                     item.Checkpoint = null;
                     item.ReplacementPageUrl = null;
                 }
-                var recovery = new DownloadRecovery(item.Checkpoint, item.ReplacementPageUrl);
+                var recovery = new DownloadRecovery(item.Checkpoint, item.ReplacementPageUrl)
+                {
+                    ComicChapterIds = item.ComicChapterIds?.ToArray()
+                };
+                ComicExportMode comicMode = item.ComicExportMode;
                 item.ResumeDownload = true;
                 string cache = _cache.For(item);
                 bool markCache = item.UsesDedicatedCache;
@@ -477,7 +488,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                             ? $"Записываем книгу в формате {format}."
                             : "Записываем EPUB и CBZ.";
                         log.Report(new(DownloadLogLevel.Information, exportMessage));
-                        IReadOnlyList<string> files = await BookExporter.ExportAsync(book, directory, format, token);
+                        IReadOnlyList<string> files = await BookExporter.ExportAsync(book, directory, format, comicMode, token);
                         if (markCache)
                         {
                             try { await QueueCache.MarkCompletedAsync(cache); }
@@ -493,7 +504,19 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                     item.CompletedPages = result.Book.PageCount;
                     item.TotalPages = result.Book.PageCount;
                     item.Message = $"Готово: {result.Files.Count} файл(а).";
-                    var entry = new HistoryEntry { Title = result.Book.Title, Url = item.Url, CompletedAt = DateTimeOffset.UtcNow, Pages = result.Book.PageCount, Files = result.Files.ToList() };
+                    var comicChapters = result.Book.ComicChapters;
+                    var entry = new HistoryEntry
+                    {
+                        Title = result.Book.Title,
+                        Url = item.Url,
+                        CompletedAt = DateTimeOffset.UtcNow,
+                        Pages = result.Book.PageCount,
+                        Files = result.Files.ToList(),
+                        IsComic = comicChapters is not null,
+                        ComicTitle = result.Book.ComicTitle,
+                        ComicChapterCount = comicChapters?.Count ?? 0,
+                        ComicLastChapter = comicChapters?.LastOrDefault()?.Title
+                    };
                     History.Insert(0, entry);
                     item.ResumeDownload = false;
                     item.Checkpoint = null;
@@ -615,6 +638,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     {
         Changed(nameof(CanStartSession));
         Changed(nameof(CanStart));
+        Changed(nameof(CanImportComicArchive));
     }
 
     private void NotifyCommandAvailability()
@@ -870,10 +894,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
     private async void OnDrop(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
         {
-            foreach (string path in (string[])e.Data.GetData(DataFormats.FileDrop))
+            foreach (string path in files)
                 if (path.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)) await LoadListAsync(path);
+            await ImportComicArchivesAsync(files.Where(IsComicArchive));
         }
         else if (e.Data.GetDataPresent(DataFormats.Text)) await AddUrlsAsync((string)e.Data.GetData(DataFormats.Text));
     }
@@ -904,7 +929,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
     private void OnHistory(object sender, RoutedEventArgs e)
     {
-        var window = new HistoryWindow(History, OpenBook, OpenBookFolder) { Owner = this };
+        var window = new HistoryWindow(History, OpenBook, OpenBookFolder, OpenComicReaderAsync, ScheduleSave) { Owner = this };
         window.ShowDialog();
     }
     private async void OnSaveJournal(object sender, RoutedEventArgs e)

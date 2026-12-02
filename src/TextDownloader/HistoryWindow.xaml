@@ -1,0 +1,115 @@
+<Window x:Class="TextDownloader.HistoryWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Библиотека — Text Downloader"
+        Width="1080" Height="630" MinWidth="820" MinHeight="460"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True"
+        FontFamily="Segoe UI Variable, Segoe UI" FontSize="13"
+        Background="{DynamicResource WindowBrush}" Foreground="{DynamicResource TextBrush}">
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="/TextDownloader;component/Styles.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="DetailLabel" TargetType="Label" BasedOn="{StaticResource {x:Type Label}}">
+                <Setter Property="Foreground" Value="{StaticResource MutedBrush}"/>
+                <Setter Property="Padding" Value="0,10,0,4"/>
+            </Style>
+        </ResourceDictionary>
+    </Window.Resources>
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+        <Grid Margin="0,0,0,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="14"/>
+                <ColumnDefinition Width="166"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <Label Content="Поиск по названию или ссылке" Target="{Binding ElementName=Search}" Padding="0,0,0,5"/>
+                <TextBox x:Name="Search"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <Label Content="Статус чтения" Target="{Binding ElementName=StatusFilter}" Padding="0,0,0,5"/>
+                <ComboBox x:Name="StatusFilter" DisplayMemberPath="Label"/>
+            </StackPanel>
+        </Grid>
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MinWidth="410"/>
+                <ColumnDefinition Width="16"/>
+                <ColumnDefinition Width="330"/>
+            </Grid.ColumnDefinitions>
+            <Grid>
+                <DataGrid x:Name="Titles" SelectionMode="Single" EnableRowVirtualization="True"
+                          VirtualizingPanel.VirtualizationMode="Recycling" ScrollViewer.CanContentScroll="True"
+                          AutomationProperties.Name="Скачанные книги">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Обложка" Width="78">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <Border Width="38" Height="52" Margin="8,5" CornerRadius="3"
+                                            Background="{StaticResource FieldBrush}" ClipToBounds="True">
+                                        <Image Source="{Binding Cover}" Stretch="UniformToFill"
+                                               Loaded="OnCoverLoaded" DataContextChanged="OnCoverDataContextChanged"/>
+                                    </Border>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Название" Binding="{Binding Title}" Width="*"
+                                            MinWidth="118" ElementStyle="{StaticResource GridTextStyle}"/>
+                        <DataGridTextColumn Header="Глава" Binding="{Binding LastChapter}" Width="110"
+                                            ElementStyle="{StaticResource GridTextStyle}"/>
+                        <DataGridTextColumn Header="Чтение" Binding="{Binding StatusLabel}" Width="100"
+                                            ElementStyle="{StaticResource GridTextStyle}"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+                <TextBlock x:Name="EmptyMessage" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="{StaticResource MutedBrush}" IsHitTestVisible="False"
+                           Margin="18" TextWrapping="Wrap" TextAlignment="Center"/>
+            </Grid>
+            <Border x:Name="Details" Grid.Column="2" Padding="16"
+                    Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource OutlineBrush}"
+                    BorderThickness="1" CornerRadius="8">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <TextBlock Text="{Binding Title}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        <TextBlock Text="{Binding Source}" Foreground="{StaticResource MutedBrush}"
+                                   Margin="0,3,0,8" TextTrimming="CharacterEllipsis" ToolTip="{Binding Source}"/>
+                        <StackPanel x:Name="ReadingPanel" Visibility="Collapsed">
+                            <Label Content="Статус чтения" Target="{Binding ElementName=ReadingStatus}"
+                                   Style="{StaticResource DetailLabel}"/>
+                            <ComboBox x:Name="ReadingStatus" DisplayMemberPath="Label"/>
+                        </StackPanel>
+                        <StackPanel x:Name="DownloadsPanel">
+                            <Label Content="Загрузка" Target="{Binding ElementName=Downloads}" Style="{StaticResource DetailLabel}"/>
+                            <ComboBox x:Name="Downloads" DisplayMemberPath="Label"/>
+                        </StackPanel>
+                        <TextBlock x:Name="DownloadInfo" Margin="0,8,0,0"
+                                   Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap"/>
+                        <Label Content="Файл книги" Target="{Binding ElementName=Files}" Style="{StaticResource DetailLabel}"/>
+                        <ComboBox x:Name="Files">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Label}" ToolTip="{Binding Path}"
+                                               TextTrimming="CharacterEllipsis"/>
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                        <WrapPanel Margin="0,12,0,0">
+                            <Button x:Name="ReadButton" Content="Читать в приложении"
+                                    Margin="0,0,6,6" Style="{StaticResource PrimaryButton}"/>
+                            <Button x:Name="OpenButton" Content="Открыть файл" Margin="0,0,6,6"/>
+                            <Button x:Name="FolderButton" Content="Открыть папку" Margin="0,0,6,6"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="ReaderMessage" TextWrapping="Wrap"
+                                   Foreground="{StaticResource MutedBrush}"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

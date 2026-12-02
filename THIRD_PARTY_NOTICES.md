@@ -41,3 +41,9 @@ SOFTWARE.
 
 WPF-основа адаптирована из проекта владельца bespalovnikita/video-downloader;
 подробности находятся в docs/ORIGIN.md.
+
+## SkiaSharp 3.119.4
+
+Встроенная читалка и обложки используют SkiaSharp для декодирования изображений.
+Лицензия MIT и уведомления нативного пакета включены в
+`third-party/SKIASHARP-LICENSE.txt` и `third-party/SKIASHARP-NOTICES.txt`.

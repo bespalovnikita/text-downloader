@@ -63,7 +63,7 @@
     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
      <Button x:Name="AuthorizationButton" Content="Авторизация сайтов…" Click="OnSiteAuthorization"
              IsEnabled="{Binding CanEditSettings}"/>
-     <Button x:Name="HistoryButton" Content="История…" Click="OnHistory"/>
+     <Button x:Name="HistoryButton" Content="Библиотека…" Click="OnHistory"/>
      <Button x:Name="UpdateButton" Content="Обновления…" Click="OnUpdate" IsEnabled="{Binding CanOpenUpdates}" Margin="3,0,0,0"/>
     </StackPanel>
     <Label Content="_Ссылки на произведения" Target="{Binding ElementName=UrlInput}"
@@ -73,6 +73,7 @@
    <Grid Grid.Row="1">
     <Grid.ColumnDefinitions>
      <ColumnDefinition Width="*"/>
+     <ColumnDefinition Width="Auto"/>
      <ColumnDefinition Width="Auto"/>
      <ColumnDefinition Width="Auto"/>
      <ColumnDefinition Width="Auto"/>
@@ -86,6 +87,8 @@
             IsEnabled="{Binding CanReceiveInput}" Click="OnPaste" Margin="6,0,0,0"/>
     <Button x:Name="LoadListButton" Grid.Column="3" Content="Открыть список…"
             IsEnabled="{Binding CanReceiveInput}" Click="OnLoadList" Margin="6,0,0,0"/>
+    <Button Grid.Column="4" Content="CBZ → EPUB…" IsEnabled="{Binding CanImportComicArchive}"
+            Click="OnImportComicArchive" Margin="6,0,0,0"/>
    </Grid>
   </Grid>
 
@@ -317,6 +320,9 @@
        <TextBlock x:Name="PreviewTitleText" Text="{Binding PreviewTitle}" TextWrapping="Wrap" FontSize="16" FontWeight="SemiBold"/>
        <TextBlock Text="{Binding PreviewMetadata}" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
        <TextBlock Text="{Binding PreviewStatus}" Style="{StaticResource Hint}" Margin="0,6,0,0"/>
+       <Button x:Name="ComicOptionsButton" Content="Главы и файлы…" Click="OnComicOptions"
+               HorizontalAlignment="Left" Margin="0,8,0,0" IsEnabled="{Binding CanEditSettings}"
+               Visibility="{Binding SupportsComicOptions,Converter={StaticResource ShowWhenTrue}}"/>
 
        <Border BorderBrush="{StaticResource OutlineBrush}" BorderThickness="0,1,0,0" Margin="0,12,0,8" Padding="0,10,0,0">
         <Border.Style>
@@ -400,6 +406,8 @@
       <Button x:Name="PreviewButton" IsEnabled="{Binding CanReceiveInput}" Content="Обновить сведения" Click="OnPreview"/>
       <Button x:Name="OpenBookButton" Content="Открыть книгу" Click="OnOpenBook"
               Visibility="{Binding HasSelectedBook,Converter={StaticResource ShowWhenTrue}}"/>
+      <Button Content="Читать здесь" Click="OnReadComic"
+              Visibility="{Binding HasSelectedComic,Converter={StaticResource ShowWhenTrue}}"/>
       <Button Content="Показать в папке" Click="OnShowBook"
               Visibility="{Binding HasSelectedBook,Converter={StaticResource ShowWhenTrue}}"/>
      </WrapPanel>

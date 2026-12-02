@@ -22,21 +22,35 @@ public static partial class BookExporter
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     public static Task<IReadOnlyList<string>> ExportAsync(BookDocument book, string outputDirectory,
-        BookFormat format, CancellationToken token)
+        BookFormat format, CancellationToken token) =>
+        ExportAsync(book, outputDirectory, format, ComicExportMode.SingleBook, token);
+
+    public static Task<IReadOnlyList<string>> ExportAsync(BookDocument book, string outputDirectory,
+        BookFormat format, ComicExportMode comicMode, CancellationToken token)
     {
         // XML creation, validation, ZIP compression and disk access never run on the UI thread.
-        return Task.Run(() => Export(book, outputDirectory, format, token), token);
+        return Task.Run(() => Export(book, outputDirectory, format, comicMode, includeCbz: true, token), token);
+    }
+
+    public static async Task<string> ExportComicEpubAsync(BookDocument book, string outputDirectory, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(book);
+        if (book.ComicChapters is null)
+            throw new InvalidDataException("Для преобразования нужны главы комикса.");
+        var files = await Task.Run(() => Export(book, outputDirectory, BookFormat.Epub, ComicExportMode.SingleBook,
+            includeCbz: false, token), token).ConfigureAwait(false);
+        return files.Single();
     }
 
     private static async Task<IReadOnlyList<string>> Export(BookDocument book, string outputDirectory,
-        BookFormat format, CancellationToken token)
+        BookFormat format, ComicExportMode comicMode, bool includeCbz, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(book);
         if (format is not (BookFormat.Epub or BookFormat.Fb2 or BookFormat.Both))
             throw new ArgumentOutOfRangeException(nameof(format));
         if (string.IsNullOrWhiteSpace(outputDirectory))
             throw new ArgumentException("Не выбрана папка сохранения.", nameof(outputDirectory));
-        var comic = book.ComicChapters is { } chapters ? SnapshotComic(book, chapters, token) : null;
+        var comic = book.ComicChapters is { } chapters ? PrepareComicParts(book, chapters, comicMode, token) : null;
         if (comic is null) book = Snapshot(book, token);
         string directory = Path.GetFullPath(outputDirectory);
         token.ThrowIfCancellationRequested();
@@ -44,43 +58,62 @@ public static partial class BookExporter
         string stage = Path.Combine(directory, ".text-downloader-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         var files = new List<StagedFile>();
+        var stagePaths = new List<string>();
+        string StagePath(string extension)
+        {
+            string path = Path.Combine(stage, (stagePaths.Count + 1).ToString(CultureInfo.InvariantCulture) + extension);
+            stagePaths.Add(path);
+            return path;
+        }
+
+        async Task StageEpubAsync(BookDocument document, ContentSection[] sections, string stem)
+        {
+            string path = StagePath(".epub");
+            await WriteEpubAsync(path, document, sections, token).ConfigureAwait(false);
+            await ValidateEpubAsync(path, document, sections, token).ConfigureAwait(false);
+            files.Add(await StagedFile.CreateAsync(path, stem, ".epub", token).ConfigureAwait(false));
+        }
+
         try
         {
-            if (comic is not null || format is BookFormat.Epub or BookFormat.Both)
-            {
-                string path = Path.Combine(stage, "book.epub");
-                var sections = comic ?? ContentSections(book);
-                await WriteEpubAsync(path, book, sections, token).ConfigureAwait(false);
-                await ValidateEpubAsync(path, book, sections, token).ConfigureAwait(false);
-                files.Add(await StagedFile.CreateAsync(path, ".epub", token).ConfigureAwait(false));
-            }
             if (comic is not null)
             {
-                string path = Path.Combine(stage, "book.cbz");
-                var images = comic.SelectMany(section => section.Images ?? []).ToArray();
-                await WriteCbzAsync(path, images, token).ConfigureAwait(false);
-                await ValidateCbzAsync(path, images, token).ConfigureAwait(false);
-                files.Add(await StagedFile.CreateAsync(path, ".cbz", token).ConfigureAwait(false));
+                foreach (var part in comic)
+                {
+                    await StageEpubAsync(part.Book, part.Sections, part.Stem).ConfigureAwait(false);
+                    if (!includeCbz) continue;
+                    string path = StagePath(".cbz");
+                    var images = part.Sections.SelectMany(section => section.Images ?? []).ToArray();
+                    await WriteCbzAsync(path, images, token).ConfigureAwait(false);
+                    await ValidateCbzAsync(path, images, token).ConfigureAwait(false);
+                    files.Add(await StagedFile.CreateAsync(path, part.Stem, ".cbz", token).ConfigureAwait(false));
+                }
             }
-            else if (format is BookFormat.Fb2 or BookFormat.Both)
+            else
             {
-                string path = Path.Combine(stage, "book.fb2");
-                WriteFb2(path, book, token);
-                ValidateFb2(path, book, token);
-                files.Add(await StagedFile.CreateAsync(path, ".fb2", token).ConfigureAwait(false));
+                string stem = SafeName(book.Title);
+                if (format is BookFormat.Epub or BookFormat.Both)
+                    await StageEpubAsync(book, ContentSections(book), stem).ConfigureAwait(false);
+                if (format is BookFormat.Fb2 or BookFormat.Both)
+                {
+                    string path = StagePath(".fb2");
+                    WriteFb2(path, book, token);
+                    ValidateFb2(path, book, token);
+                    files.Add(await StagedFile.CreateAsync(path, stem, ".fb2", token).ConfigureAwait(false));
+                }
             }
             token.ThrowIfCancellationRequested();
             await PublicationGate.WaitAsync(token).ConfigureAwait(false);
-            try { return Publish(files, directory, SafeName(book.Title), token); }
+            try { return Publish(files, directory, token); }
             finally { PublicationGate.Release(); }
         }
         finally
         {
             // This randomly named directory was created by this invocation only.
             // Never recursively remove directories or unrelated output files.
-            foreach (string name in new[] { "book.epub", "book.fb2", "book.cbz" })
+            foreach (string path in stagePaths)
             {
-                try { File.Delete(Path.Combine(stage, name)); }
+                try { File.Delete(path); }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
@@ -146,26 +179,25 @@ public static partial class BookExporter
             "chapter" + (index + 1).ToString("D4", CultureInfo.InvariantCulture) + ".xhtml",
             chapter.Title, chapter.SourceUrl, chapter.Paragraphs)).ToArray();
 
-    private sealed record StagedFile(string Path, string Extension, long Length, string Hash)
+    private sealed record StagedFile(string Path, string Stem, string Extension, long Length, string Hash)
     {
-        public static async Task<StagedFile> CreateAsync(string path, string extension, CancellationToken token)
+        public static async Task<StagedFile> CreateAsync(string path, string stem, string extension, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
                 bufferSize: 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
             byte[] hash = await SHA256.HashDataAsync(stream, token).ConfigureAwait(false);
-            return new(path, extension, stream.Length, Convert.ToHexString(hash));
+            return new(path, stem, extension, stream.Length, Convert.ToHexString(hash));
         }
     }
 
-    private static IReadOnlyList<string> Publish(List<StagedFile> files, string directory, string name,
-        CancellationToken token)
+    private static IReadOnlyList<string> Publish(List<StagedFile> files, string directory, CancellationToken token)
     {
         for (int suffix = 1; suffix <= 10000; suffix++)
         {
             token.ThrowIfCancellationRequested();
-            string stem = suffix == 1 ? name : $"{name} ({suffix})";
-            string[] targets = files.Select(file => Path.Combine(directory, stem + file.Extension)).ToArray();
+            string copy = suffix == 1 ? "" : $" ({suffix})";
+            string[] targets = files.Select(file => Path.Combine(directory, file.Stem + copy + file.Extension)).ToArray();
             if (targets.Any(path => File.Exists(path) || Directory.Exists(path))) continue;
             var moved = new List<(StagedFile File, string Target)>();
             try
@@ -253,14 +285,15 @@ public static partial class BookExporter
         XElement P(string value) => new(Html + "p", value);
         var titleBody = new List<object> { new XElement(Html + "h1", book.Title) };
         if (!string.IsNullOrWhiteSpace(book.Author)) titleBody.Add(P(book.Author));
-        titleBody.Add(new XElement(Html + "p", "Источник: ", new XElement(Html + "a",
-            new XAttribute("href", book.SourceUrl.AbsoluteUri), book.SourceUrl.AbsoluteUri)));
+        if (!book.SourceUrl.IsFile)
+            titleBody.Add(new XElement(Html + "p", "Источник: ", new XElement(Html + "a",
+                new XAttribute("href", book.SourceUrl.AbsoluteUri), book.SourceUrl.AbsoluteUri)));
         titleBody.Add(P($"Загружено страниц источника: {book.PageCount}"));
         if (hasChapters) titleBody.Add(P($"Глав: {sections.Length}"));
         var metadata = new XElement(Opf + "metadata", new XAttribute(XNamespace.Xmlns + "dc", Dc.NamespaceName),
             new XElement(Dc + "identifier", new XAttribute("id", "book-id"), uid),
             new XElement(Dc + "title", book.Title), new XElement(Dc + "language", "ru"),
-            new XElement(Dc + "source", book.SourceUrl.AbsoluteUri));
+            book.SourceUrl.IsFile ? null : new XElement(Dc + "source", book.SourceUrl.AbsoluteUri));
         if (!string.IsNullOrWhiteSpace(book.Author)) metadata.Add(new XElement(Dc + "creator", book.Author));
         metadata.Add(new XElement(Opf + "meta", new XAttribute("property", "dcterms:modified"),
             DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)));
@@ -443,7 +476,8 @@ public static partial class BookExporter
             manifest["nav"].Attribute("properties")?.Value != "nav")
             throw new InvalidDataException("Неверный порядок EPUB spine или оглавления.");
         if (package.Descendants(Dc + "title").Single().Value != book.Title ||
-            package.Descendants(Dc + "source").Single().Value != book.SourceUrl.AbsoluteUri ||
+            !package.Descendants(Dc + "source").Select(source => source.Value)
+                .SequenceEqual(book.SourceUrl.IsFile ? [] : new[] { book.SourceUrl.AbsoluteUri }) ||
             package.Descendants(Dc + "language").Single().Value != "ru" ||
             package.Descendants(Dc + "identifier").Single().Value != Identifier(book) ||
             !package.Descendants(Dc + "creator").Select(author => author.Value).SequenceEqual(
