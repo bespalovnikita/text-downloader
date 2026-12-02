@@ -8,7 +8,7 @@ using System.Xml.Linq;
 namespace TextDownloader.Core;
 
 /// <summary>Creates validated books, then publishes a complete, non-overwriting result.</summary>
-public static class BookExporter
+public static partial class BookExporter
 {
     private static readonly XNamespace Html = "http://www.w3.org/1999/xhtml";
     private static readonly XNamespace Opf = "http://www.idpf.org/2007/opf";
@@ -25,10 +25,10 @@ public static class BookExporter
         BookFormat format, CancellationToken token)
     {
         // XML creation, validation, ZIP compression and disk access never run on the UI thread.
-        return Task.Run<IReadOnlyList<string>>(() => Export(book, outputDirectory, format, token), token);
+        return Task.Run(() => Export(book, outputDirectory, format, token), token);
     }
 
-    private static IReadOnlyList<string> Export(BookDocument book, string outputDirectory,
+    private static async Task<IReadOnlyList<string>> Export(BookDocument book, string outputDirectory,
         BookFormat format, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(book);
@@ -36,7 +36,8 @@ public static class BookExporter
             throw new ArgumentOutOfRangeException(nameof(format));
         if (string.IsNullOrWhiteSpace(outputDirectory))
             throw new ArgumentException("Не выбрана папка сохранения.", nameof(outputDirectory));
-        book = Snapshot(book, token);
+        var comic = book.ComicChapters is { } chapters ? SnapshotComic(book, chapters, token) : null;
+        if (comic is null) book = Snapshot(book, token);
         string directory = Path.GetFullPath(outputDirectory);
         token.ThrowIfCancellationRequested();
         Directory.CreateDirectory(directory);
@@ -45,22 +46,32 @@ public static class BookExporter
         var files = new List<StagedFile>();
         try
         {
-            if (format is BookFormat.Epub or BookFormat.Both)
+            if (comic is not null)
             {
-                string path = Path.Combine(stage, "book.epub");
-                WriteEpub(path, book, token);
-                ValidateEpub(path, book, token);
-                files.Add(StagedFile.Create(path, ".epub", token));
+                string path = Path.Combine(stage, "book.cbz");
+                await WriteCbzAsync(path, comic, token).ConfigureAwait(false);
+                await ValidateCbzAsync(path, comic, token).ConfigureAwait(false);
+                files.Add(await StagedFile.CreateAsync(path, ".cbz", token).ConfigureAwait(false));
             }
-            if (format is BookFormat.Fb2 or BookFormat.Both)
+            else
             {
-                string path = Path.Combine(stage, "book.fb2");
-                WriteFb2(path, book, token);
-                ValidateFb2(path, book, token);
-                files.Add(StagedFile.Create(path, ".fb2", token));
+                if (format is BookFormat.Epub or BookFormat.Both)
+                {
+                    string path = Path.Combine(stage, "book.epub");
+                    WriteEpub(path, book, token);
+                    ValidateEpub(path, book, token);
+                    files.Add(await StagedFile.CreateAsync(path, ".epub", token).ConfigureAwait(false));
+                }
+                if (format is BookFormat.Fb2 or BookFormat.Both)
+                {
+                    string path = Path.Combine(stage, "book.fb2");
+                    WriteFb2(path, book, token);
+                    ValidateFb2(path, book, token);
+                    files.Add(await StagedFile.CreateAsync(path, ".fb2", token).ConfigureAwait(false));
+                }
             }
             token.ThrowIfCancellationRequested();
-            PublicationGate.Wait(token);
+            await PublicationGate.WaitAsync(token).ConfigureAwait(false);
             try { return Publish(files, directory, SafeName(book.Title), token); }
             finally { PublicationGate.Release(); }
         }
@@ -68,7 +79,7 @@ public static class BookExporter
         {
             // This randomly named directory was created by this invocation only.
             // Never recursively remove directories or unrelated output files.
-            foreach (string name in new[] { "book.epub", "book.fb2" })
+            foreach (string name in new[] { "book.epub", "book.fb2", "book.cbz" })
             {
                 try { File.Delete(Path.Combine(stage, name)); }
                 catch (IOException) { }
@@ -137,11 +148,13 @@ public static class BookExporter
 
     private sealed record StagedFile(string Path, string Extension, long Length, string Hash)
     {
-        public static StagedFile Create(string path, string extension, CancellationToken token)
+        public static async Task<StagedFile> CreateAsync(string path, string extension, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            using var stream = File.OpenRead(path);
-            return new(path, extension, stream.Length, Convert.ToHexString(SHA256.HashData(stream)));
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                bufferSize: 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            byte[] hash = await SHA256.HashDataAsync(stream, token).ConfigureAwait(false);
+            return new(path, extension, stream.Length, Convert.ToHexString(hash));
         }
     }
 

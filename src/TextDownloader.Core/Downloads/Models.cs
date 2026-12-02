@@ -13,11 +13,16 @@ public sealed record StoryPage(Uri Url, int Number, string Title, string? Author
 
 public sealed record BookChapter(string Title, Uri SourceUrl, IReadOnlyList<string> Paragraphs);
 
+public sealed record ComicPage(string FilePath, string MediaType, long Length, string Sha256);
+
+public sealed record ComicChapter(string Title, Uri SourceUrl, IReadOnlyList<ComicPage> Pages);
+
 public sealed record BookDocument(string Title, string? Author, Uri SourceUrl,
     IReadOnlyList<string> Paragraphs, int PageCount)
 {
     /// <summary>Ordered logical chapters; null represents a story without separate chapters.</summary>
     public IReadOnlyList<BookChapter>? Chapters { get; init; }
+    public IReadOnlyList<ComicChapter>? ComicChapters { get; init; }
 }
 
 public enum DownloadLogLevel { Detail, Information, Warning, Error }
@@ -36,5 +41,7 @@ public sealed record DownloadRecovery(DownloadCheckpoint? Checkpoint, Uri? Repla
 
 public sealed class AgeConfirmationRequiredException : Exception
 {
-    public AgeConfirmationRequiredException() : base("Sefan запросил подтверждение возраста. Если вам исполнилось 18 лет, включите подтверждение в настройках задания.") { }
+    public AgeConfirmationRequiredException() : this("Sefan") { }
+
+    public AgeConfirmationRequiredException(string source) : base($"{source} запросил подтверждение возраста. Если вам исполнилось 18 лет, включите подтверждение в настройках задания.") { }
 }
