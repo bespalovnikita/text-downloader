@@ -7,6 +7,8 @@ public static class StoryCacheLayout
 {
     internal static string Pages(string root, Uri first) => Path.Combine(root, Key(first));
     internal static string Bestweapon(string root, Uri first) => Path.Combine(root, "bestweapon", Key(first));
+    internal static string MangaLib(string root, Uri first) => Path.Combine(root, "mangalib", Key(first));
+    internal static string ComX(string root, Uri first) => Path.Combine(root, "com-x", Key(first));
 
     // Historical versions used shared folders named after the first reading URL.
     // These paths are only used to assess the age of a saved attempt.

@@ -1,0 +1,272 @@
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using TextDownloader.Core;
+
+internal static class MangaLibTests
+{
+    private const int MangaId = 987654;
+    private const string Slug = "example-manhwa";
+    private const string SlugUrl = "987654--" + Slug;
+    private const string Title = "Синтетическая манхва";
+    private const string ApiPath = "/api/manga/" + SlugUrl;
+    private static readonly Uri Source = new("https://mangalib.me/ru/manga/" + SlugUrl);
+    private static readonly Uri Example = new("https://mangalib.me/ru/manga/184230--akademi-peulleieoleul-jug-yeossda");
+    private static readonly string[] ImagePaths = [ImagePath(101, 1), ImagePath(101, 2), ImagePath(103, 1), ImagePath(201, 1)];
+    private static readonly byte[][] Pngs = new[]
+    {
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQZGAAAABPABoSAV74AAAAAElFTkSuQmCC",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwY2AAAADWAEfF6ng8AAAAAElFTkSuQmCC",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoYmAAAAGKAINfSy7TAAAAAElFTkSuQmCC",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4w8AAAAKYAN3rxP+VAAAAAElFTkSuQmCC",
+    }.Select(Convert.FromBase64String).ToArray();
+
+    public static async Task PreviewAndExportAsync()
+    {
+        using (var defaultRegistry = new SupportedStorySource())
+        using (var sessionRegistry = SupportedStorySource.CreateFactory()(TimeSpan.Zero))
+        {
+            Check(defaultRegistry.CanHandle(Example), "The MangaLib title is missing from the default registry.");
+            Check(sessionRegistry.CanHandle(Example), "The application source factory does not accept the MangaLib title.");
+            foreach (string bad in new[]
+            {
+                "https://mangalib.me.example.invalid/ru/manga/" + SlugUrl,
+                "https://user:secret@mangalib.me/ru/manga/" + SlugUrl,
+                "https://mangalib.me:9443/ru/manga/" + SlugUrl,
+                "https://mangalib.me/ru/manga/",
+                "https://mangalib.me/ru/catalog",
+            })
+                Check(!defaultRegistry.CanHandle(new Uri(bad)), $"Unexpected title URL accepted: {bad}");
+        }
+
+        using var folder = new TemporaryDirectory();
+        using var handler = new MangaHandler();
+        using var source = new SupportedStorySource([new MangaLibSource(handler, TimeSpan.Zero)]);
+        var downloader = new StoryDownloader(source, Path.Combine(folder.Path, "cache"));
+        var decoratedUrl = new Uri(Source.AbsoluteUri + "?tracking=1#title");
+        var preview = await downloader.PreviewAsync(decoratedUrl, false, CancellationToken.None);
+        Equal(Source, preview.Url);
+        Equal(Title, preview.Title);
+        Check(handler.Calls.All(uri => uri.Host == "api.cdnlibs.org" && uri.AbsolutePath != ApiPath + "/chapter"),
+            "The title preview started downloading chapter data or images.");
+
+        handler.Calls.Clear();
+        var book = await downloader.DownloadAsync(decoratedUrl, false, false, null, CancellationToken.None);
+        Equal(Source, book.SourceUrl);
+        Equal(Title, book.Title);
+        Equal(4, book.PageCount);
+        var chapters = book.ComicChapters ?? throw new InvalidOperationException("The comic model was not returned.");
+        Sequence(new[] { 2, 1, 1 }, chapters.Select(chapter => chapter.Pages.Count));
+        Sequence(ImagePaths, handler.ImageCalls);
+        Sequence(new[] { "1:2:", "1:10.5:7", "2:1:" }, handler.ChapterCalls);
+        Sequence(Pngs.Select(Convert.ToHexString), chapters.SelectMany(chapter => chapter.Pages)
+            .Select(page => Convert.ToHexString(File.ReadAllBytes(page.FilePath))));
+
+        string output = Path.Combine(folder.Path, "output");
+        string first = (await BookExporter.ExportAsync(book, output, BookFormat.Both, CancellationToken.None)).Single();
+        Equal(".cbz", Path.GetExtension(first));
+        byte[] firstBytes = await File.ReadAllBytesAsync(first);
+        using (var zip = ZipFile.OpenRead(first))
+        {
+            Sequence(new[] { "0001/000001.png", "0001/000002.png", "0002/000001.png", "0003/000001.png" },
+                zip.Entries.Select(entry => entry.FullName));
+            for (int i = 0; i < Pngs.Length; i++)
+            {
+                using var image = zip.Entries[i].Open();
+                using var bytes = new MemoryStream();
+                await image.CopyToAsync(bytes);
+                Sequence(Pngs[i], bytes.ToArray());
+            }
+        }
+
+        string second = (await BookExporter.ExportAsync(book, output, BookFormat.Fb2, CancellationToken.None)).Single();
+        Equal(".cbz", Path.GetExtension(second));
+        Check(first != second, "Repeat CBZ publication overwrote the first result.");
+        Sequence(firstBytes, await File.ReadAllBytesAsync(first));
+        await File.WriteAllBytesAsync(chapters[0].Pages[0].FilePath, Pngs[1]);
+        await ThrowsAsync<InvalidDataException>(() => BookExporter.ExportAsync(book, output, BookFormat.Epub, CancellationToken.None));
+        Sequence(new[] { first, second }.Order(), Directory.GetFiles(output).Order());
+        Check(!Directory.EnumerateDirectories(output).Any(), "CBZ export left staging directories.");
+    }
+
+    public static async Task RejectForeignOrIncompleteAsync()
+    {
+        await RejectAsync(new MangaHandler { ForeignManga = true }, expectedImageRequests: 0);
+        await RejectAsync(new MangaHandler { InvalidPageUrl = "https://example.invalid/stolen.png" }, expectedImageRequests: 0);
+        await RejectAsync(new MangaHandler { InvalidPageNumber = 3 }, expectedImageRequests: 0);
+        await RejectAsync(new MangaHandler { NonImageResponse = true }, expectedImageRequests: 1);
+    }
+
+    private static async Task RejectAsync(MangaHandler handler, int expectedImageRequests)
+    {
+        using (handler)
+        using (var folder = new TemporaryDirectory())
+        using (var source = new MangaLibSource(handler, TimeSpan.Zero))
+        {
+            await ThrowsAsync<InvalidDataException>(() => new StoryDownloader(source, folder.Path)
+                .DownloadAsync(Source, false, false, null, CancellationToken.None));
+            Equal(expectedImageRequests, handler.ImageCalls.Count());
+        }
+    }
+
+    public static async Task ResumeAndCacheIntegrityAsync()
+    {
+        using var folder = new TemporaryDirectory();
+        using (var cancellation = new CancellationTokenSource())
+        using (var blocked = new MangaHandler { HoldPath = ImagePaths[1] })
+        using (var source = new MangaLibSource(blocked, TimeSpan.Zero))
+        {
+            var downloading = new StoryDownloader(source, folder.Path).DownloadAsync(Source, false, false, null, cancellation.Token);
+            await blocked.HoldStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await ThrowsAsync<OperationCanceledException>(() => downloading);
+            Sequence(ImagePaths.Take(2), blocked.ImageCalls);
+        }
+
+        using (var resumed = new MangaHandler())
+        using (var source = new MangaLibSource(resumed, TimeSpan.Zero))
+        {
+            var book = await new StoryDownloader(source, folder.Path).DownloadAsync(Source, false, false, null, CancellationToken.None);
+            Equal(4, book.PageCount);
+            Sequence(ImagePaths.Skip(1), resumed.ImageCalls);
+            await File.WriteAllBytesAsync(book.ComicChapters![0].Pages[0].FilePath, Pngs[1]);
+        }
+
+        using (var repaired = new MangaHandler())
+        using (var source = new MangaLibSource(repaired, TimeSpan.Zero))
+        {
+            var book = await new StoryDownloader(source, folder.Path).DownloadAsync(Source, false, false, null, CancellationToken.None);
+            Equal(4, book.PageCount);
+            Equal(ImagePaths[0], repaired.ImageCalls.First());
+            Sequence(Pngs[0], await File.ReadAllBytesAsync(book.ComicChapters![0].Pages[0].FilePath));
+        }
+    }
+
+    private static string ImagePath(int chapter, int page)
+    {
+        string extension = chapter == 101 && page == 2 ? "jpg" : "png";
+        return $"/manga/{Slug}/chapters/{chapter}/{page}.{extension}";
+    }
+
+    private sealed class MangaHandler : HttpMessageHandler
+    {
+        public List<Uri> Calls { get; } = [];
+        public IEnumerable<string> ImageCalls => Calls.Where(uri => uri.Host == "img3.cdnlibs.org").Select(uri => uri.AbsolutePath);
+        public IEnumerable<string> ChapterCalls => Calls.Where(uri => uri.AbsolutePath == ApiPath + "/chapter").Select(ChapterKey);
+        public TaskCompletionSource HoldStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? HoldPath { get; init; }
+        public bool ForeignManga { get; init; }
+        public string? InvalidPageUrl { get; init; }
+        public int? InvalidPageNumber { get; init; }
+        public bool NonImageResponse { get; init; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Equal(HttpMethod.Get, request.Method);
+            Uri uri = request.RequestUri!;
+            Calls.Add(uri);
+            if (uri.Host == "api.cdnlibs.org")
+            {
+                Check(request.Headers.TryGetValues("Site-Id", out var site) && site.Single() == "1", "MangaLib site header is missing.");
+                return uri.AbsolutePath switch
+                {
+                    ApiPath => Json(new { id = MangaId, slug = Slug, slug_url = SlugUrl, name = "Synthetic manhwa", rus_name = Title, model = "manga", site = 1 }),
+                    ApiPath + "/chapters" => Json(new[]
+                    {
+                        IndexChapter(201, 4, "2", "1", Branch(201, null)),
+                        IndexChapter(104, 3, "1", "11", Branch(104, null, false)),
+                        IndexChapter(102, 2, "1", "10.5", Branch(102, null, false), Branch(103, 7)),
+                        IndexChapter(101, 1, "1", "2", Branch(105, 9), Branch(101, null)),
+                    }),
+                    ApiPath + "/chapter" => ChapterKey(uri) switch
+                    {
+                        "1:2:" => Chapter(101, "1", "2", null, 2, ForeignManga, InvalidPageUrl, InvalidPageNumber),
+                        "1:10.5:7" => Chapter(103, "1", "10.5", 7, 1),
+                        "2:1:" => Chapter(201, "2", "1", null, 1),
+                        _ => throw new InvalidOperationException($"Unexpected chapter request: {uri}"),
+                    },
+                    _ => throw new InvalidOperationException($"Unexpected API request: {uri}"),
+                };
+            }
+
+            int index = Array.IndexOf(ImagePaths, uri.AbsolutePath);
+            if (uri.Host != "img3.cdnlibs.org" || index < 0)
+                throw new InvalidOperationException($"Unexpected image request: {uri}");
+            if (uri.AbsolutePath == HoldPath)
+            {
+                HoldStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+
+            var content = new ByteArrayContent(NonImageResponse ? Encoding.UTF8.GetBytes("<html>Unavailable</html>") : Pngs[index]);
+            content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }
+
+        private static string ChapterKey(Uri uri)
+        {
+            var query = uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
+                .Select(pair => pair.Split('=', 2))
+                .ToDictionary(pair => pair[0], pair => Uri.UnescapeDataString(pair[1]));
+            return $"{query["volume"]}:{query["number"]}:{query.GetValueOrDefault("branch_id")}";
+        }
+
+        private static object Branch(int id, int? branchId, bool? open = null) =>
+            new { id, branch_id = branchId, restricted_view = open is null ? null : new { is_open = open.Value } };
+
+        private static object IndexChapter(int id, int index, string volume, string number, params object[] branches) =>
+            new { id, index, item_number = index, volume, number, name = "Глава " + number, branches_count = branches.Length, branches };
+
+        private static HttpResponseMessage Chapter(int id, string volume, string number, int? branchId, int pageCount,
+            bool foreignManga = false, string? invalidPageUrl = null, int? invalidPageNumber = null) =>
+            Json(new
+            {
+                id,
+                manga_id = foreignManga ? MangaId + 1 : MangaId,
+                volume,
+                number,
+                branch_id = branchId,
+                type = "chapter",
+                name = "Глава " + number,
+                pages = Enumerable.Range(1, pageCount).Reverse().Select(page => new
+                {
+                    chapter_id = id,
+                    slug = page == 2 ? invalidPageNumber ?? page : page,
+                    url = page == 2 && invalidPageUrl is not null ? invalidPageUrl : "/" + ImagePath(id, page),
+                }),
+            });
+
+        private static HttpResponseMessage Json(object data) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { data }), Encoding.UTF8, "application/json"),
+        };
+    }
+
+    private sealed class TemporaryDirectory : IDisposable
+    {
+        public string Path { get; } = Directory.CreateTempSubdirectory("TextDownloader-MangaLib-").FullName;
+
+        public void Dispose() => Directory.Delete(Path, recursive: true);
+    }
+
+    private static void Check(bool value, string message)
+    {
+        if (!value) throw new InvalidOperationException(message);
+    }
+
+    private static void Equal<T>(T expected, T actual) =>
+        Check(EqualityComparer<T>.Default.Equals(expected, actual), $"Expected [{expected}], got [{actual}].");
+
+    private static void Sequence<T>(IEnumerable<T> expected, IEnumerable<T> actual) =>
+        Check(expected.SequenceEqual(actual), $"Expected [{string.Join(", ", expected)}], got [{string.Join(", ", actual)}].");
+
+    private static async Task ThrowsAsync<T>(Func<Task> action) where T : Exception
+    {
+        try { await action(); }
+        catch (T) { return; }
+        throw new InvalidOperationException($"Expected {typeof(T).Name}.");
+    }
+}

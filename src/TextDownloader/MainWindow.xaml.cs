@@ -85,8 +85,19 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             if (!Set(ref _recoveryItem, value)) return;
             RecoveryPageInput.Text = value?.Checkpoint?.PendingPageUrl?.AbsoluteUri ?? "";
             RecoveryError.Text = "";
+            Changed(nameof(SupportsManualRecovery));
             Changed(nameof(CanImportRecoveryPage));
             Changed(nameof(CanRecoverInBrowser));
+        }
+    }
+
+    public bool SupportsManualRecovery
+    {
+        get
+        {
+            if (RecoveryItem?.Checkpoint?.PendingPageUrl is not { } pending) return false;
+            using IStorySource source = _sourceFactory(_settings.GetPageDelay(), null);
+            return source.CanRecover(pending);
         }
     }
 
@@ -284,7 +295,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (IsUpdating || _closing) { CurrentStatus = "Добавление ссылок временно недоступно во время обновления."; return; }
         if (raw.Length > 1024 * 1024) { CurrentStatus = "Список ссылок слишком велик (не более 1 МиБ)."; return; }
         var candidates = Regex.Matches(raw, "https?://[^\\s<>\\\"']+", RegexOptions.IgnoreCase).Select(m => m.Value.TrimEnd(')', ',', ';')).ToArray();
-        if (candidates.Length == 0) { CurrentStatus = "Вставьте HTTP- или HTTPS-ссылку на страницу чтения."; return; }
+        if (candidates.Length == 0) { CurrentStatus = "Вставьте HTTP- или HTTPS-ссылку на произведение или страницу чтения."; return; }
         if (Items.Count + candidates.Length > 10000) { CurrentStatus = "Очередь ограничена 10 000 ссылками."; return; }
         int added = 0, rejected = 0;
         QueueItem? first = null;
@@ -306,7 +317,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         CurrentStatus = added == 0 && rejected == 0
             ? "Все ссылки уже есть в очереди."
-            : $"Добавлено: {added}." + (rejected > 0 ? $" Не поддерживаются: {rejected}. Нужна ссылка на поддерживаемую страницу чтения." : "");
+            : $"Добавлено: {added}." + (rejected > 0 ? $" Не поддерживаются: {rejected}. Нужна ссылка на произведение или страницу чтения поддерживаемого сайта." : "");
         Log(CurrentStatus, rejected > 0 ? DownloadLogLevel.Warning : DownloadLogLevel.Information);
         if (first is not null && QueueView.Contains(first)) SelectedItem = first;
         await SaveSafelyAsync();
@@ -404,7 +415,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         TimeSpan pageDelay, CancellationToken token, bool useBrowser)
     {
         string? sessionError = null;
-        Log($"Очередь запущена. Заданий: {pending.Length}. Формат: {format}. Интервал запросов: {pageDelay.TotalSeconds:0.#######} с.");
+        Log($"Очередь запущена. Заданий: {pending.Length}. Формат текста: {format}. Интервал запросов: {pageDelay.TotalSeconds:0.#######} с.");
         try
         {
             await SaveOrThrowAsync();
@@ -425,7 +436,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 string cache = _cache.For(item);
                 bool markCache = item.UsesDedicatedCache;
                 item.Status = QueueStatus.Running;
-                item.Message = "Получаем текст…";
+                item.Message = "Начинаем загрузку…";
                 CurrentStatus = item.DisplayTitle;
                 Log((recovery.Checkpoint is null ? "Начинаем загрузку" : "Продолжаем загрузку") + $" · {item.Url}", item: item);
                 var log = SourceJournal(item);
@@ -462,7 +473,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                         var downloader = new StoryDownloader(source, cache);
                         BookDocument book = await downloader.DownloadAsync(url, confirmAdult, false, progress, token, recovery);
                         token.ThrowIfCancellationRequested();
-                        log.Report(new(DownloadLogLevel.Information, $"Записываем книгу в формате {format}."));
+                        string exportFormat = book.ComicChapters is null ? format.ToString() : "CBZ";
+                        log.Report(new(DownloadLogLevel.Information, $"Записываем книгу в формате {exportFormat}."));
                         IReadOnlyList<string> files = await BookExporter.ExportAsync(book, directory, format, token);
                         if (markCache)
                         {
@@ -503,13 +515,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                         PreviewMetadata = info.Name + " · " + (result.Book.Author ?? "Автор не указан") + $" · {info.CountLabel}: {result.Book.PageCount}";
                         PreviewText = string.Join("\n\n", result.Book.Paragraphs.Take(12));
                         if (PreviewText.Length > 5000) PreviewText = PreviewText[..5000] + "…";
-                        PreviewStatus = "Книга готова. Нажмите «Открыть книгу».";
+                        PreviewStatus = result.Book.ComicChapters is null
+                            ? "Книга готова. Нажмите «Открыть книгу»."
+                            : "Файл CBZ готов. Нажмите «Открыть книгу».";
                     }
                 }
                 catch (OperationCanceledException)
                 {
                     item.Status = _stopReason == StopReason.Pause ? QueueStatus.Paused : QueueStatus.Cancelled;
-                    item.Message = item.Status == QueueStatus.Paused ? "Пауза. Продолжение использует загруженные фрагменты." : "Загрузка отменена. Фрагменты сохранены в кеше.";
+                    item.Message = item.Status == QueueStatus.Paused ? "Пауза. Продолжение использует сохранённые страницы." : "Загрузка отменена. Проверенные страницы сохранены в кеше.";
                     Log(item.Message, item: item);
                     break;
                 }
@@ -808,7 +822,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             item.Status = QueueStatus.Queued;
             item.Message = "Повторная загрузка готова к запуску. Прежние книги сохранены.";
         }
-        CurrentStatus = "Нажмите «Скачать очередь». Для обновлённого текста включите «Скачать заново (без кеша)».";
+        CurrentStatus = "Нажмите «Скачать очередь». Чтобы получить страницы с сайта снова, включите «Скачать заново (без кеша)».";
         ScheduleSave();
     }
     private void OnRemove(object sender, RoutedEventArgs e)
@@ -881,9 +895,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void OpenBook(string? path)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) { CurrentStatus = "Файл книги отсутствует или недоступен."; return; }
-        if (!new[] { ".epub", ".fb2" }.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)) { CurrentStatus = "Можно открыть только EPUB или FB2."; return; }
+        string extension = Path.GetExtension(path);
+        if (!new[] { ".epub", ".fb2", ".cbz" }.Contains(extension, StringComparer.OrdinalIgnoreCase)) { CurrentStatus = "Можно открыть файлы EPUB, FB2 и CBZ."; return; }
         try { Process.Start(new ProcessStartInfo(Path.GetFullPath(path)) { UseShellExecute = true }); }
-        catch (Exception error) { CurrentStatus = "Windows не смогла открыть книгу. Выберите приложение для EPUB/FB2. " + error.Message; }
+        catch (Exception error) { CurrentStatus = $"Windows не смогла открыть книгу. Выберите приложение для {extension[1..].ToUpperInvariant()}. " + error.Message; }
     }
     private void OnHistory(object sender, RoutedEventArgs e)
     {

@@ -96,9 +96,10 @@
      <ColumnDefinition Width="Auto"/><ColumnDefinition Width="112"/><ColumnDefinition Width="Auto"/>
      <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
-    <Label Content="Формат" Target="{Binding ElementName=FormatCombo}" Padding="0,0,8,0" VerticalAlignment="Center"/>
+    <Label Content="Формат текста" Target="{Binding ElementName=FormatCombo}" Padding="0,0,8,0" VerticalAlignment="Center"/>
     <ComboBox x:Name="FormatCombo" Grid.Column="1" SelectedValuePath="Tag"
-              SelectedValue="{Binding Format,Mode=TwoWay}" IsEnabled="{Binding CanEditSettings}">
+              SelectedValue="{Binding Format,Mode=TwoWay}" IsEnabled="{Binding CanEditSettings}"
+              ToolTip="Манга, манхва и комиксы сохраняются в CBZ автоматически.">
      <ComboBoxItem Tag="{x:Static core:BookFormat.Both}" Content="EPUB + FB2"/>
      <ComboBoxItem Tag="{x:Static core:BookFormat.Epub}" Content="EPUB"/>
      <ComboBoxItem Tag="{x:Static core:BookFormat.Fb2}" Content="FB2"/>
@@ -330,26 +331,29 @@
          <TextBlock Text="{Binding RecoveryItem.DisplayTitle}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                     ToolTip="{Binding RecoveryItem.DisplayTitle}" Margin="0,4,0,0"/>
          <TextBlock Text="{Binding RecoveryItem.Message}" Style="{StaticResource Hint}" Margin="0,4,0,0"/>
-         <Label Content="Последняя успешно загруженная страница" Target="{Binding ElementName=LastSuccessfulPageInput}" Padding="0,8,0,3"/>
-         <DockPanel>
-          <Button DockPanel.Dock="Right" Content="Копировать" Click="OnCopyLastPage" Margin="6,0,0,0">
-           <Button.Style>
-            <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-             <Style.Triggers>
-              <DataTrigger Binding="{Binding RecoveryItem.Checkpoint.LastSuccessfulPageUrl}" Value="{x:Null}"><Setter Property="IsEnabled" Value="False"/></DataTrigger>
-             </Style.Triggers>
-            </Style>
-           </Button.Style>
-          </Button>
-          <TextBox x:Name="LastSuccessfulPageInput" IsReadOnly="True"
-                   Text="{Binding RecoveryItem.Checkpoint.LastSuccessfulPageUrl.AbsoluteUri,Mode=OneWay,TargetNullValue='Ещё не загружена',FallbackValue='Ещё не загружена'}"/>
-         </DockPanel>
-         <Label Content="Адрес страницы для продолжения" Target="{Binding ElementName=RecoveryPageInput}" Padding="0,8,0,3"/>
-         <TextBox x:Name="RecoveryPageInput" IsEnabled="{Binding CanEditSettings}"/>
+         <StackPanel Visibility="{Binding SupportsManualRecovery,Converter={StaticResource ShowWhenTrue}}">
+          <Label Content="Последняя успешно загруженная страница" Target="{Binding ElementName=LastSuccessfulPageInput}" Padding="0,8,0,3"/>
+          <DockPanel>
+           <Button DockPanel.Dock="Right" Content="Копировать" Click="OnCopyLastPage" Margin="6,0,0,0">
+            <Button.Style>
+             <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+              <Style.Triggers>
+               <DataTrigger Binding="{Binding RecoveryItem.Checkpoint.LastSuccessfulPageUrl}" Value="{x:Null}"><Setter Property="IsEnabled" Value="False"/></DataTrigger>
+              </Style.Triggers>
+             </Style>
+            </Button.Style>
+           </Button>
+           <TextBox x:Name="LastSuccessfulPageInput" IsReadOnly="True"
+                    Text="{Binding RecoveryItem.Checkpoint.LastSuccessfulPageUrl.AbsoluteUri,Mode=OneWay,TargetNullValue='Ещё не загружена',FallbackValue='Ещё не загружена'}"/>
+          </DockPanel>
+          <Label Content="Адрес страницы для продолжения" Target="{Binding ElementName=RecoveryPageInput}" Padding="0,8,0,3"/>
+          <TextBox x:Name="RecoveryPageInput" IsEnabled="{Binding CanEditSettings}"/>
+         </StackPanel>
          <TextBlock x:Name="RecoveryError" Foreground="{StaticResource DangerBrush}" Style="{StaticResource OptionalText}" TextWrapping="Wrap"/>
          <WrapPanel Margin="0,6,0,0">
           <Button x:Name="UseRecoveryPageButton" Content="Принять адрес" Margin="0,0,6,6"
-                  Click="OnUseRecoveryPage" IsEnabled="{Binding CanEditSettings}"/>
+                  Click="OnUseRecoveryPage" IsEnabled="{Binding CanEditSettings}"
+                  Visibility="{Binding SupportsManualRecovery,Converter={StaticResource ShowWhenTrue}}"/>
           <Button Content="Открыть в браузере" Click="OnOpenRecoveryPage" IsEnabled="{Binding CanEditSettings}"
                   Visibility="{Binding CanImportRecoveryPage,Converter={StaticResource ShowWhenTrue}}" Margin="0,0,6,6"/>
           <Button x:Name="ImportRecoveryPageButton" Content="Добавить HTML…" Click="OnImportRecoveryPage"
