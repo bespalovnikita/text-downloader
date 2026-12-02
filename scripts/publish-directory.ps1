@@ -28,6 +28,11 @@ if (Test-Path -LiteralPath $Directory) {
     -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
     -p:PublishReferencesDocumentationFiles=false -p:DebugType=None -p:DebugSymbols=false -o $Directory
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish: код завершения $LASTEXITCODE" }
+# The native SkiaSharp NuGet asset includes a symbol file even with DebugSymbols=false.
+$skiaSymbols = Join-Path $Directory 'libSkiaSharp.pdb'
+if (Test-Path -LiteralPath $skiaSymbols -PathType Leaf) {
+    Remove-Item -LiteralPath $skiaSymbols
+}
 foreach ($name in @('README.md', 'THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $root $name) -Destination (Join-Path $Directory $name)
 }
