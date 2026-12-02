@@ -22,6 +22,10 @@ public sealed class QueueItem : INotifyPropertyChanged
     public Guid? CacheRunId { get; set; }
     public bool ResumeDownload { get; set; }
     public Uri? ReplacementPageUrl { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? ComicChapterIds { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ComicExportMode ComicExportMode { get; set; } = ComicExportMode.SingleBook;
     private DownloadCheckpoint? _checkpoint;
     public DownloadCheckpoint? Checkpoint
     {
@@ -56,6 +60,8 @@ public sealed class QueueItem : INotifyPropertyChanged
     private void Changed([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
+public enum ComicReadingStatus { NotStarted, Reading, Read }
+
 public sealed class HistoryEntry
 {
     public string Title { get; set; } = "";
@@ -63,6 +69,16 @@ public sealed class HistoryEntry
     public DateTimeOffset CompletedAt { get; set; }
     public int Pages { get; set; }
     public List<string> Files { get; set; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsComic { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int ComicChapterCount { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ComicLastChapter { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ComicTitle { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public ComicReadingStatus ReadingStatus { get; set; }
     [JsonIgnore] public string LocalDate => CompletedAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
 }
 

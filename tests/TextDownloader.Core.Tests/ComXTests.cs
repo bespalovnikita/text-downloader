@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -13,6 +14,7 @@ internal static class ComXTests
     private static readonly Uri Source = new($"https://com-x.life/reader/{NewsId}/{ChapterId}");
     private static readonly Uri Catalog = new($"https://com-x.life/{NewsId}-example-comic.html");
     private static readonly Uri OtherChapter = new($"https://com-x.life/reader/{NewsId}/{ChapterId + 1}");
+    private static readonly Uri LockedChapter = new($"https://com-x.life/reader/{NewsId}/{ChapterId + 2}");
     private static readonly Uri LaterChapter = new($"https://com-x.life/reader/{NewsId}/{LaterChapterId}");
     private static readonly string[] ImagePaths = [$"{NewsId}/{ChapterId}/b.jpg", $"{NewsId}/{ChapterId}/a.jpg"];
     private static readonly Uri[] ImageUrls = ImagePaths.Select(path => new Uri("https://img.com-x.life/comix/" + path)).ToArray();
@@ -114,6 +116,47 @@ internal static class ComXTests
         await VerifyExportAsync(book, Path.Combine(folder.Path, "output"), [Images[0], Images[1], ("image/png", LaterPng)]);
     }
 
+    public static async Task CatalogSelectionAsync()
+    {
+        using var folder = new TemporaryDirectory();
+        using var handler = SeriesHandler();
+        using var source = new SupportedStorySource([new ComXSource(handler, TimeSpan.Zero)]);
+        IComicStorySource comicSource = source;
+        Check(comicSource.CanListComicChapters(Source), "The Com-X catalog is missing from the source registry.");
+        var catalog = await comicSource.GetComicCatalogAsync(Source, false, CancellationToken.None);
+        Equal(Title, catalog.Title);
+        Sequence(new[] { LockedChapter, OtherChapter, Source, LaterChapter }, catalog.Chapters.Select(chapter => chapter.SourceUrl));
+        Sequence(new[] { "1", "1", "1", "2" }, catalog.Chapters.Select(chapter => chapter.Volume));
+        Sequence(new[] { "6", "7", "8", "9" }, catalog.Chapters.Select(chapter => chapter.Number));
+        Sequence(new[] { false, true, true, true }, catalog.Chapters.Select(chapter => chapter.IsAvailable));
+        Sequence(catalog.Chapters.Skip(2).Select(chapter => chapter.Id),
+            catalog.DefaultChapterIds ?? throw new InvalidOperationException("The catalog omitted the default reader suffix."));
+        Sequence(new[] { Source, Catalog }, handler.Calls);
+
+        string id = LaterChapterId.ToString(CultureInfo.InvariantCulture);
+        Equal(id, catalog.Chapters[^1].Id);
+        var downloader = new StoryDownloader(source, folder.Path);
+        foreach (string[] ids in new[] { new[] { id, "99999999" }, new[] { id, catalog.Chapters[0].Id },
+                     new[] { id, id }, Array.Empty<string>() })
+        {
+            handler.Calls.Clear();
+            await ThrowsAsync<InvalidDataException>(() => downloader.DownloadAsync(Source, false, false, null,
+                CancellationToken.None, new DownloadRecovery(null, null) { ComicChapterIds = ids }));
+            Check(handler.Calls.All(uri => uri == Source || uri == Catalog), "An invalid selection started downloading chapters.");
+        }
+
+        handler.Calls.Clear();
+        var book = await downloader.DownloadAsync(Source, false, false, null, CancellationToken.None,
+            new DownloadRecovery(null, null) { ComicChapterIds = [id] });
+        var selected = book.ComicChapters?.Single() ?? throw new InvalidOperationException("The selected chapter is missing.");
+        Equal(1, book.PageCount);
+        Equal(LaterChapter, selected.SourceUrl);
+        Equal("2", selected.Volume);
+        Equal("9", selected.Number);
+        Sequence(new[] { Source, Catalog, LaterChapter, LaterImageUrl }, handler.Calls);
+        Sequence(LaterPng, await File.ReadAllBytesAsync(selected.Pages.Single().FilePath));
+    }
+
     public static async Task RejectChapterNavigationAsync()
     {
         string foreign = $"/reader/{NewsId + 1}/{LaterChapterId}";
@@ -145,8 +188,28 @@ internal static class ComXTests
         LaterHtml = ReaderHtml(chapterId: LaterChapterId, canonical: LaterChapter, pages: 1, images: [LaterImagePath],
             next: laterNext ?? Catalog.AbsoluteUri, previous: laterPrevious ?? Source.AbsolutePath + "#last",
             chapterIndex: laterIndex, totalChapters: 10),
+        CatalogHtml = ChapterCatalogHtml(),
         ChallengeUrl = challengeUrl,
     };
+
+    private static string ChapterCatalogHtml()
+    {
+        var chapters = new[]
+        {
+            new { id = LaterChapterId, posi = 0, pages = 1, title = "2 - 9", volume = 2, number = 9, date = "03.01.2026" },
+            new { id = ChapterId, posi = 1, pages = 2, title = "1 - 8", volume = 1, number = 8, date = "02.01.2026" },
+            new { id = ChapterId + 1, posi = 2, pages = 1, title = "1 - 7", volume = 1, number = 7, date = "01.01.2026" },
+            new { id = ChapterId + 2, posi = 3, pages = 0, title = "1 - 6", volume = 1, number = 6, date = "31.12.2025" },
+        };
+        string data = JsonSerializer.Serialize(new { news_id = NewsId, title = Title, chapters });
+        return $"""
+            <html><head>
+              <title>{Title}</title>
+              <link rel="canonical" href="{Catalog}">
+              <script>window.__DATA__ = {data};</script>
+            </head><body><header class="page__header"><h1>{Title}</h1></header></body></html>
+            """;
+    }
 
     public static async Task RejectForeignOrIncompleteAsync()
     {
@@ -258,6 +321,7 @@ internal static class ComXTests
         public List<Uri> Calls { get; } = [];
         public string Html { get; init; } = ReaderHtml();
         public string? LaterHtml { get; init; }
+        public string? CatalogHtml { get; init; }
         public Uri? ResponseUrl { get; init; }
         public Uri? ChallengeUrl { get; init; }
         public bool RejectFirstPrimaryImage { get; init; }
@@ -269,13 +333,14 @@ internal static class ComXTests
             Equal(HttpMethod.Get, request.Method);
             Uri uri = request.RequestUri!;
             Calls.Add(uri);
-            if (uri == Source || uri == LaterChapter && LaterHtml is not null)
+            string? html = uri == Source ? Html : uri == LaterChapter ? LaterHtml : uri == Catalog ? CatalogHtml : null;
+            if (html is not null)
             {
                 bool challenge = uri == ChallengeUrl;
                 var response = new HttpResponseMessage(challenge ? HttpStatusCode.Found : HttpStatusCode.OK)
                 {
                     RequestMessage = ResponseUrl is null ? request : new HttpRequestMessage(HttpMethod.Get, ResponseUrl),
-                    Content = new StringContent(uri == Source ? Html : LaterHtml!, Encoding.UTF8, "text/html"),
+                    Content = new StringContent(html, Encoding.UTF8, "text/html"),
                 };
                 if (challenge) response.Headers.Location = new Uri("/_c?t=fixture", UriKind.Relative);
                 return Task.FromResult(response);

@@ -22,6 +22,69 @@ internal static class ChapterExportTests
         await InvalidChapterModelsAsync();
     }
 
+    public static async Task ImportCbzAsync()
+    {
+        using var folder = new Folder();
+        const string title = "Локальный комикс";
+        string input = Path.Combine(folder.Path, title + ".cbz");
+        string output = Path.Combine(folder.Path, "books");
+        string[] paths = ["Глава 2/p2.png", "Глава 2/p10.png", "Глава 10/p1.png"];
+        byte[][] pngs =
+        [
+            Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQZGAAAABPABoSAV74AAAAAElFTkSuQmCC"),
+            Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwY2AAAADWAEfF6ng8AAAAAElFTkSuQmCC"),
+            Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoYmAAAAGKAINfSy7TAAAAAElFTkSuQmCC"),
+        ];
+        using (var zip = ZipFile.Open(input, ZipArchiveMode.Create))
+        {
+            for (int i = paths.Length - 1; i >= 0; i--)
+            {
+                using var page = zip.CreateEntry(paths[i]).Open();
+                await page.WriteAsync(pngs[i]);
+            }
+        }
+        byte[] original = await File.ReadAllBytesAsync(input);
+        using (CbzArchive archive = await CbzArchive.OpenAsync(input))
+        {
+            Equal(paths, archive.Pages.Select(page => page.FullName), "CBZ chapters and pages are not sorted by their numbers.");
+            var first = await archive.GetPageInfoAsync(archive.Pages[0]);
+            Check(first is { MediaType: "image/png", Width: 1, Height: 1 }, "The CBZ reader did not detect the PNG dimensions.");
+        }
+
+        var result = await CbzArchive.ConvertToEpubAsync(input, output, null, CancellationToken.None);
+        Check(result is { PageCount: 3, ChapterCount: 2 } && result.Title == title &&
+            Path.GetExtension(result.EpubPath) == ".epub", "CBZ conversion did not produce the expected chapters and pages.");
+        Equal(new[] { result.EpubPath }, Directory.GetFiles(output), "CBZ import created unexpected output files.");
+        Equal(original, await File.ReadAllBytesAsync(input), "CBZ conversion altered the original archive.");
+        using (var epub = ZipFile.OpenRead(result.EpubPath))
+        {
+            string[] images =
+            [
+                "EPUB/images/chapter0001/000001.png", "EPUB/images/chapter0001/000002.png", "EPUB/images/chapter0002/000001.png"
+            ];
+            for (int i = 0; i < pngs.Length; i++)
+                await VerifyImageBytesAsync(epub.GetEntry(images[i])!, pngs[i]);
+            var nav = Read(epub, "EPUB/nav.xhtml");
+            Equal(new[] { "Глава 2", "Глава 10" }, nav.Descendants(Html + "a").Select(link => link.Value),
+                "Imported CBZ chapter order changed in the EPUB.");
+            Check(!Read(epub, "EPUB/package.opf").Descendants(Dc + "source").Any(), "The EPUB exposes a private CBZ source.");
+            foreach (var item in epub.Entries.Where(item => item.FullName.EndsWith(".xhtml", StringComparison.Ordinal)))
+                Check(!Read(epub, item.FullName).Descendants().Attributes().Any(attribute =>
+                    attribute.Value.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ||
+                    attribute.Value.Contains(folder.Path, StringComparison.Ordinal)), "The EPUB contains a local source path.");
+        }
+
+        string malformed = Path.Combine(folder.Path, "unsafe.cbz");
+        using (var zip = ZipFile.Open(malformed, ZipArchiveMode.Create))
+        using (var entry = zip.CreateEntry("../outside.png").Open())
+            await entry.WriteAsync(pngs[0]);
+        bool rejected = false;
+        try { await CbzArchive.ConvertToEpubAsync(malformed, output, null, CancellationToken.None); }
+        catch (InvalidDataException) { rejected = true; }
+        Check(rejected, "CBZ import accepted an unsafe entry path.");
+        Equal(new[] { result.EpubPath }, Directory.GetFiles(output), "Rejected CBZ import left a partial EPUB.");
+    }
+
     internal static async Task VerifyComicExportsAsync(IReadOnlyList<string> paths, BookDocument book,
         IReadOnlyList<(string MediaType, byte[] Bytes)> images)
     {

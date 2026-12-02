@@ -9,7 +9,7 @@ using HtmlAgilityPack;
 namespace TextDownloader.Core;
 
 /// <summary>Follows a Com-X reader link and its subsequent chapters.</summary>
-public sealed class ComXSource : IBookStorySource
+public sealed partial class ComXSource : IComicStorySource
 {
     private const string SourceName = "Com-X";
     private static readonly Uri Site = new("https://com-x.life/");
@@ -72,13 +72,24 @@ public sealed class ComXSource : IBookStorySource
         Uri first = NormalizeToFirstPage(url);
         string cacheRoot = Path.GetFullPath(cacheDirectory);
         string? title = null;
+        string? series = null;
         var chapters = new List<ComicChapter>();
         var visited = new HashSet<Uri>();
         bool useCache = !refresh;
         int completed = 0;
         long? previousOrdinal = null;
         Uri? previous = null;
-        for (Uri? current = first; current is not null;)
+        SelectedChapter[]? plan = null;
+        if (recovery?.ComicChapterIds is { } selection)
+        {
+            progress?.Report(new DownloadProgress(0, null, "Читаем список глав Com-X…")
+            {
+                Checkpoint = new DownloadCheckpoint(first, null, first)
+            });
+            plan = await PrepareSelectionAsync(first, selection, progress, cancellationToken).ConfigureAwait(false);
+        }
+
+        for (Uri? current = plan?[0].Metadata.SourceUrl ?? first; current is not null;)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (chapters.Count >= MaxChapters || !visited.Add(current))
@@ -90,14 +101,17 @@ public sealed class ComXSource : IBookStorySource
                 Checkpoint = checkpoint
             });
             Chapter chapter;
-            try { chapter = await ReadChapterAsync(current, cancellationToken).ConfigureAwait(false); }
+            try { chapter = plan?[chapters.Count].Reader ??
+                    await ReadChapterAsync(current, cancellationToken).ConfigureAwait(false); }
             catch (ReaderAccessException error)
             {
                 throw new IOException(error.Message + " Нажмите «Продолжить через браузер».", error);
             }
 
-            var (next, ordinal) = GetNavigation(current, chapter.Navigation);
-            if (previous is not null)
+            var (next, ordinal) = plan is null
+                ? GetNavigation(current, chapter.Navigation)
+                : (chapters.Count + 1 < plan.Length ? plan[chapters.Count + 1].Metadata.SourceUrl : null, null);
+            if (plan is null && previous is not null)
             {
                 if (previousOrdinal + 1 != ordinal || chapter.Navigation.Previous is { } predecessor &&
                     ReadLinkedChapter(current, predecessor, allowCatalog: false) != previous)
@@ -107,12 +121,18 @@ public sealed class ComXSource : IBookStorySource
                 throw new InvalidDataException("Com-X повторил ссылку на уже прочитанную главу.");
 
             title ??= next is null ? chapter.Title : chapter.Series;
+            series ??= chapter.Series;
             string directory = StoryCacheLayout.ComX(cacheRoot, current);
             var (pages, fullyCached) = await DownloadChapterAsync(current, chapter, directory, useCache, completed,
                 next is null ? completed + chapter.Images.Length : null, progress, cancellationToken).ConfigureAwait(false);
             useCache = fullyCached;
             completed += pages.Length;
-            chapters.Add(new ComicChapter(chapter.Title, current, Array.AsReadOnly(pages)));
+            ComicCatalogChapter? metadata = plan?[chapters.Count].Metadata;
+            chapters.Add(new ComicChapter(chapter.Title, current, Array.AsReadOnly(pages))
+            {
+                Volume = metadata?.Volume ?? chapter.Volume,
+                Number = metadata?.Number ?? chapter.Number
+            });
             previous = current;
             previousOrdinal = ordinal;
             current = next;
@@ -120,7 +140,11 @@ public sealed class ComXSource : IBookStorySource
 
         cancellationToken.ThrowIfCancellationRequested();
         progress?.Report(new DownloadProgress(completed, completed, "Страницы проверены. Подготавливаем EPUB и CBZ."));
-        return new BookDocument(title!, null, first, [], completed) { ComicChapters = chapters.AsReadOnly() };
+        return new BookDocument(title!, null, first, [], completed)
+        {
+            ComicChapters = chapters.AsReadOnly(),
+            ComicTitle = series
+        };
     }
 
     private async Task<(ComicPage[] Pages, bool FullyCached)> DownloadChapterAsync(Uri reader, Chapter chapter,
@@ -165,19 +189,22 @@ public sealed class ComXSource : IBookStorySource
         return (pages, useCache);
     }
 
-    private async Task<Chapter> ReadChapterAsync(Uri first, CancellationToken token)
+    private Task<Chapter> ReadChapterAsync(Uri first, CancellationToken token) =>
+        ReadDocumentAsync(first, html => ParseChapter(first, html), token);
+
+    private async Task<T> ReadDocumentAsync<T>(Uri target, Func<string, T> parse, CancellationToken token,
+        Uri? catalogReader = null) where T : class
     {
         if (_browser is not null)
         {
             await _throttle.EnterAsync(_delay, token).ConfigureAwait(false);
             try
             {
-                _log?.Report(new(DownloadLogLevel.Detail, $"Браузер · {first}"));
-                return await _browser.ReadPageAsync(first, (actual, html) =>
+                _log?.Report(new(DownloadLogLevel.Detail, $"Браузер · {target}"));
+                return await _browser.ReadPageAsync(target, (actual, html) =>
                 {
-                    if (!IsHttps(actual) || GetRoute(actual)?.Url != first)
-                        throw new InvalidDataException("Браузер открыл другой адрес вместо ожидаемой главы Com-X.");
-                    return ParseChapter(first, html);
+                    ValidateTransport(target, actual, image: false, catalog: catalogReader is not null);
+                    return parse(html);
                 }, token).ConfigureAwait(false);
             }
             finally { _throttle.Exit(); }
@@ -187,12 +214,13 @@ public sealed class ComXSource : IBookStorySource
         requestStop.CancelAfter(RequestTimeout);
         try
         {
-            using var response = await SendAsync(first, null, requestStop.Token).ConfigureAwait(false);
+            using var response = await SendAsync(target, catalogReader, requestStop.Token,
+                catalog: catalogReader is not null).ConfigureAwait(false);
             if (response.Content.Headers.ContentLength > MaxHtmlBytes)
                 throw new InvalidDataException("Страница читалки Com-X слишком велика.");
             await response.Content.LoadIntoBufferAsync(MaxHtmlBytes).WaitAsync(requestStop.Token).ConfigureAwait(false);
             string html = await response.Content.ReadAsStringAsync(requestStop.Token).ConfigureAwait(false);
-            return ParseChapter(first, html);
+            return parse(html);
         }
         catch (OperationCanceledException error) when (!token.IsCancellationRequested)
         {
@@ -200,14 +228,16 @@ public sealed class ComXSource : IBookStorySource
         }
     }
 
-    private async Task<HttpResponseMessage> SendAsync(Uri original, Uri? reader, CancellationToken token)
+    private async Task<HttpResponseMessage> SendAsync(Uri original, Uri? reader, CancellationToken token,
+        bool catalog = false)
     {
         Uri current = original;
+        bool image = reader is not null && !catalog;
         for (int redirects = 0; ; redirects++)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
             request.Headers.UserAgent.ParseAdd("TextDownloader/1.0");
-            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(reader is null ? "text/html" : "image/*"));
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(image ? "image/*" : "text/html"));
             request.Headers.Referrer = reader;
 
             await _throttle.EnterAsync(_delay, token).ConfigureAwait(false);
@@ -223,14 +253,14 @@ public sealed class ComXSource : IBookStorySource
             {
                 _log?.Report(new(DownloadLogLevel.Detail, $"Com-X · HTTP {(int)response.StatusCode}"));
                 Uri actual = response.RequestMessage?.RequestUri ?? current;
-                ValidateTransport(original, actual, reader is not null);
+                ValidateTransport(original, actual, image, catalog);
                 if (response.IsSuccessStatusCode) return response;
                 if (StoryRedirect.IsRedirect(response.StatusCode))
                 {
                     current = StoryRedirect.ReadLocation(actual, response, redirects);
-                    ValidateTransport(original, current, reader is not null);
+                    ValidateTransport(original, current, image, catalog);
                 }
-                else if (reader is null && response.StatusCode == HttpStatusCode.Forbidden)
+                else if (!image && response.StatusCode == HttpStatusCode.Forbidden)
                     throw new ReaderAccessException("Com-X ограничил доступ обычному запросу.");
                 else
                     throw new HttpRequestException($"Com-X · HTTP {(int)response.StatusCode}.", null, response.StatusCode);
@@ -244,14 +274,15 @@ public sealed class ComXSource : IBookStorySource
         }
     }
 
-    private static void ValidateTransport(Uri original, Uri received, bool image)
+    private static void ValidateTransport(Uri original, Uri received, bool image, bool catalog)
     {
         if (!image && IsHttps(received) && IsReaderHost(received.Host) && received.AbsolutePath == "/_c")
             throw new ReaderAccessException("Com-X запросил проверку браузера.");
-        if (image
-            ? !IsHttps(received) || !IsImageHost(received.Host) || received.Fragment.Length != 0 ||
-              received.PathAndQuery != original.PathAndQuery
-            : !IsHttps(received) || GetRoute(received)?.Url != original)
+        bool valid = IsHttps(received) && (image
+            ? IsImageHost(received.Host) && received.Fragment.Length == 0 && received.PathAndQuery == original.PathAndQuery
+            : catalog ? IsReaderHost(received.Host) && received.PathAndQuery == original.PathAndQuery
+                : GetRoute(received)?.Url == original);
+        if (!valid)
             throw new InvalidDataException("Com-X перенаправил запрос за пределы ожидаемой главы.");
     }
 
@@ -270,26 +301,8 @@ public sealed class ComXSource : IBookStorySource
                 throw new InvalidDataException("Канонический адрес Com-X указывает на другую главу.");
         }
 
-        foreach (var script in document.DocumentNode.Descendants("script"))
-        {
-            string content = script.InnerText;
-            Match assignment = DataAssignment.Match(content);
-            if (!assignment.Success) continue;
-
-            try
-            {
-                // Parse the single JSON value without evaluating the reader's script.
-                var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(content[(assignment.Index + assignment.Length)..]));
-                using var data = JsonDocument.ParseValue(ref reader);
-                return ReadData(document, data.RootElement, route);
-            }
-            catch (JsonException error)
-            {
-                throw new InvalidDataException("Com-X вернул некорректные данные читалки.", error);
-            }
-        }
-
-        throw new InvalidDataException("Com-X не вернул данные открытой главы.");
+        using JsonDocument data = ReadEmbeddedData(document, "Com-X не вернул данные открытой главы.");
+        return ReadData(document, data.RootElement, route);
     }
 
     private static Chapter ReadData(HtmlDocument document, JsonElement data, Route route)
@@ -330,7 +343,9 @@ public sealed class ComXSource : IBookStorySource
             .Select(node => HtmlEntity.DeEntitize(node.GetAttributeValue("href", ""))).ToArray();
         var navigation = new Navigation(ReadText(data, "next"), ReadText(data, "prev"), nextLinks,
             ReadNumber(data, "chapter_index"), ReadNumber(data, "chapters_total"));
-        return new Chapter(title, series, images, alternate == host ? null : alternate, navigation);
+        var (volume, number) = ReadChapterCoordinates(title[(series.Length + 3)..]);
+        return new Chapter(title, series, images, alternate == host ? null : alternate, navigation, volume, number,
+            ReadText(data, "post_link"), FindCatalogPage(document, route));
     }
 
     private static long? GetChapterOrdinal(Navigation navigation)
@@ -408,7 +423,8 @@ public sealed class ComXSource : IBookStorySource
     public void Dispose() => _client.Dispose();
 
     private sealed record Route(Uri Url, long Work, long Chapter);
-    private sealed record Chapter(string Title, string Series, Uri[] Images, string? AlternateHost, Navigation Navigation);
+    private sealed record Chapter(string Title, string Series, Uri[] Images, string? AlternateHost, Navigation Navigation,
+        string? Volume, string? Number, string? CatalogAddress, Uri? CatalogPage);
     private sealed record Navigation(string? Next, string? Previous, string[] NextLinks, long? Index, long? Total);
     private sealed class ReaderAccessException(string message) : IOException(message);
 }

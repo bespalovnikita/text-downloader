@@ -95,6 +95,96 @@ internal static class MangaLibTests
         await RejectAsync(new MangaHandler { NonImageResponse = true }, expectedImageRequests: 1);
     }
 
+    public static async Task CatalogSelectionAsync()
+    {
+        using var folder = new TemporaryDirectory();
+        using var handler = new MangaHandler();
+        using var source = new SupportedStorySource([new MangaLibSource(handler, TimeSpan.Zero)]);
+        IComicStorySource comicSource = source;
+        Check(comicSource.CanListComicChapters(Source), "The MangaLib catalog is missing from the source registry.");
+        var catalog = await comicSource.GetComicCatalogAsync(Source, false, CancellationToken.None);
+        Equal(Title, catalog.Title);
+        Sequence(new[] { "1:2", "1:10.5", "1:11", "2:1" }, catalog.Chapters.Select(chapter => chapter.Id));
+        Sequence(new[] { true, true, false, true }, catalog.Chapters.Select(chapter => chapter.IsAvailable));
+        Sequence(new[] { "1", "1", "1", "2" }, catalog.Chapters.Select(chapter => chapter.Volume));
+        Sequence(new[] { "2", "10.5", "11", "1" }, catalog.Chapters.Select(chapter => chapter.Number));
+        Check(catalog.Chapters.All(chapter => chapter.SourceUrl.Host == Source.Host), "The catalog contains foreign chapter links.");
+        Check(!handler.ChapterCalls.Any() && !handler.ImageCalls.Any(), "Listing chapters fetched chapter details or images.");
+
+        var downloader = new StoryDownloader(source, folder.Path);
+        foreach (string[] ids in new[] { new[] { "1:2", "1:11" }, new[] { "1:2", "99:99" }, Array.Empty<string>() })
+        {
+            handler.Calls.Clear();
+            await ThrowsAsync<InvalidDataException>(() => downloader.DownloadAsync(Source, false, false, null,
+                CancellationToken.None, new DownloadRecovery(null, null) { ComicChapterIds = ids }));
+            Check(!handler.ChapterCalls.Any() && !handler.ImageCalls.Any(), "An invalid selection started downloading chapters.");
+        }
+
+        handler.Calls.Clear();
+        var book = await downloader.DownloadAsync(Source, false, false, null, CancellationToken.None,
+            new DownloadRecovery(null, null) { ComicChapterIds = ["2:1", "1:2"] });
+        var chapters = book.ComicChapters ?? throw new InvalidOperationException("The selected manga chapters are missing.");
+        Equal(3, book.PageCount);
+        Sequence(new[] { "1", "2" }, chapters.Select(chapter => chapter.Volume));
+        Sequence(new[] { "2", "1" }, chapters.Select(chapter => chapter.Number));
+        Sequence(new[] { "1:2:", "2:1:" }, handler.ChapterCalls);
+        Sequence(new[] { ImagePaths[0], ImagePaths[1], ImagePaths[3] }, handler.ImageCalls);
+    }
+
+    public static async Task SplitExportsAsync()
+    {
+        using var folder = new TemporaryDirectory();
+        using var handler = new MangaHandler();
+        using var source = new MangaLibSource(handler, TimeSpan.Zero);
+        var book = await new StoryDownloader(source, Path.Combine(folder.Path, "cache"))
+            .DownloadAsync(Source, false, false, null, CancellationToken.None);
+        var loaded = book.ComicChapters ?? throw new InvalidOperationException("The split export fixture has no chapters.");
+        ComicChapter[] chapters =
+        [
+            loaded[0] with { Volume = "10" },
+            loaded[1] with { Volume = null, Number = null },
+            loaded[2] with { Volume = "10" },
+        ];
+        book = book with { ComicChapters = chapters };
+
+        var volumes = await BookExporter.ExportAsync(book, Path.Combine(folder.Path, "volumes"), BookFormat.Fb2,
+            ComicExportMode.ByVolume, CancellationToken.None);
+        Equal(4, volumes.Count);
+        await VerifySplitPieceAsync(volumes.Take(2).ToArray(), book, "Том 10", [chapters[0], chapters[2]],
+            [Pngs[0], Pngs[1], Pngs[3]]);
+        await VerifySplitPieceAsync(volumes.Skip(2).ToArray(), book, "Без тома", [chapters[1]], [Pngs[2]]);
+
+        string output = Path.Combine(folder.Path, "chapters");
+        Directory.CreateDirectory(output);
+        string occupied = Path.Combine(output, book.Title + " - Глава 2.cbz");
+        const string sentinel = "Existing archive";
+        await File.WriteAllTextAsync(occupied, sentinel);
+        var split = await BookExporter.ExportAsync(book, output, BookFormat.Epub, ComicExportMode.ByChapter, CancellationToken.None);
+        Equal(6, split.Count);
+        await VerifySplitPieceAsync(split.Take(2).ToArray(), book, "Том 10, глава 2", [chapters[0]], [Pngs[0], Pngs[1]], " (2)");
+        await VerifySplitPieceAsync(split.Skip(2).Take(2).ToArray(), book, "Глава 2", [chapters[1]], [Pngs[2]], " (2)");
+        await VerifySplitPieceAsync(split.Skip(4).ToArray(), book, "Том 10, глава 1", [chapters[2]], [Pngs[3]], " (2)");
+        Equal(sentinel, await File.ReadAllTextAsync(occupied));
+
+        var before = split.ToDictionary(path => path, File.ReadAllBytes);
+        await File.WriteAllBytesAsync(chapters[2].Pages[0].FilePath, Pngs[0]);
+        await ThrowsAsync<InvalidDataException>(() => BookExporter.ExportAsync(book, output, BookFormat.Both,
+            ComicExportMode.ByChapter, CancellationToken.None));
+        Sequence(split.Append(occupied).Order(), Directory.GetFiles(output).Order());
+        Check(!Directory.EnumerateDirectories(output).Any(), "A failed split export left staging directories.");
+        foreach (var original in before)
+            Sequence(original.Value, await File.ReadAllBytesAsync(original.Key));
+    }
+
+    private static async Task VerifySplitPieceAsync(IReadOnlyList<string> paths, BookDocument original, string label,
+        ComicChapter[] chapters, byte[][] images, string collisionSuffix = "")
+    {
+        string title = original.Title + " - " + label;
+        Sequence(new[] { title + collisionSuffix, title + collisionSuffix }, paths.Select(Path.GetFileNameWithoutExtension));
+        var piece = original with { Title = title, ComicChapters = chapters, PageCount = images.Length };
+        await ChapterExportTests.VerifyComicExportsAsync(paths, piece, images.Select(bytes => ("image/png", bytes)).ToArray());
+    }
+
     private static async Task RejectAsync(MangaHandler handler, int expectedImageRequests)
     {
         using (handler)

@@ -1,0 +1,91 @@
+<Window x:Class="TextDownloader.ComicOptionsWindow" x:ClassModifier="internal"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:core="clr-namespace:TextDownloader.Core;assembly=TextDownloader.Core"
+ Title="Главы и файлы" Width="760" Height="640" MinWidth="580" MinHeight="460"
+ Background="{DynamicResource WindowBrush}" Foreground="{DynamicResource TextBrush}"
+ FontFamily="Segoe UI Variable, Segoe UI" FontSize="13" UseLayoutRounding="True" WindowStartupLocation="CenterOwner">
+ <Window.Resources>
+  <ResourceDictionary>
+   <ResourceDictionary.MergedDictionaries>
+    <ResourceDictionary Source="/TextDownloader;component/Styles.xaml"/>
+   </ResourceDictionary.MergedDictionaries>
+   <ItemsPanelTemplate x:Key="ChapterChoices"><VirtualizingStackPanel/></ItemsPanelTemplate>
+   <Style x:Key="ChapterChoiceBox" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+    <Setter Property="Width" Value="135"/>
+    <Setter Property="ItemsPanel" Value="{StaticResource ChapterChoices}"/>
+    <Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/>
+    <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
+    <Setter Property="ToolTip" Value="{Binding SelectedItem.RangeLabel,RelativeSource={RelativeSource Self}}"/>
+   </Style>
+  </ResourceDictionary>
+ </Window.Resources>
+ <Grid Margin="16">
+  <Grid.RowDefinitions>
+   <RowDefinition Height="Auto"/>
+   <RowDefinition Height="Auto"/>
+   <RowDefinition Height="*"/>
+   <RowDefinition Height="Auto"/>
+   <RowDefinition Height="Auto"/>
+  </Grid.RowDefinitions>
+  <TextBlock x:Name="WorkTitle" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,12"/>
+  <StackPanel x:Name="SelectionTools" Grid.Row="1" IsEnabled="False">
+   <WrapPanel Margin="0,0,0,8">
+    <Button Content="Все открытые" Click="OnSelectAll" Margin="0,0,6,0"/>
+    <Button x:Name="DefaultSelection" Content="С указанной главы" Click="OnSelectDefault"
+            Visibility="Collapsed" Margin="0,0,6,0"/>
+    <Button Content="Снять выбор" Click="OnClear" Margin="0,0,12,0"/>
+    <Label Content="Том" Target="{Binding ElementName=Volume}" Padding="0,0,6,0" VerticalAlignment="Center"/>
+    <ComboBox x:Name="Volume" Width="116" Margin="0,0,6,0"/>
+    <Button Content="Выбрать том" Click="OnSelectVolume" Margin="0"/>
+   </WrapPanel>
+   <WrapPanel Margin="0,0,0,10">
+    <Label Content="С главы" Target="{Binding ElementName=RangeStart}" Padding="0,0,6,0" VerticalAlignment="Center"/>
+    <ComboBox x:Name="RangeStart" Style="{StaticResource ChapterChoiceBox}"
+              DisplayMemberPath="RangeLabel" Margin="0,0,10,0"/>
+    <Label Content="По главу" Target="{Binding ElementName=RangeEnd}" Padding="0,0,6,0" VerticalAlignment="Center"/>
+    <ComboBox x:Name="RangeEnd" Style="{StaticResource ChapterChoiceBox}"
+              DisplayMemberPath="RangeLabel" Margin="0,0,6,0"/>
+    <Button Content="Выбрать диапазон" Click="OnSelectRange" Margin="0"/>
+   </WrapPanel>
+  </StackPanel>
+  <DataGrid x:Name="Chapters" Grid.Row="2" CanUserSortColumns="False" CanUserReorderColumns="False"
+            SelectionMode="Single" EnableRowVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling"
+            AutomationProperties.Name="Главы произведения">
+   <DataGrid.Columns>
+    <DataGridTemplateColumn Header="Скачать" Width="85">
+     <DataGridTemplateColumn.CellTemplate>
+      <DataTemplate>
+       <CheckBox HorizontalAlignment="Center" IsChecked="{Binding Selected,Mode=TwoWay,UpdateSourceTrigger=PropertyChanged}"
+                 IsEnabled="{Binding Chapter.IsAvailable}" AutomationProperties.Name="{Binding Chapter.Title}"/>
+      </DataTemplate>
+     </DataGridTemplateColumn.CellTemplate>
+    </DataGridTemplateColumn>
+    <DataGridTextColumn Header="Том" Width="90" Binding="{Binding Volume}" ElementStyle="{StaticResource GridTextStyle}"/>
+    <DataGridTextColumn Header="Глава" Width="80" Binding="{Binding Number}" ElementStyle="{StaticResource GridTextStyle}"/>
+    <DataGridTextColumn Header="Название" Width="*" Binding="{Binding Chapter.Title}" ElementStyle="{StaticResource GridTextStyle}"/>
+    <DataGridTextColumn Header="Доступ" Width="94" Binding="{Binding Access}" ElementStyle="{StaticResource GridTextStyle}"/>
+   </DataGrid.Columns>
+  </DataGrid>
+  <WrapPanel Grid.Row="3" Margin="0,12,0,0">
+   <Label Content="Файлы EPUB и CBZ" Target="{Binding ElementName=Mode}" Padding="0,0,8,0" VerticalAlignment="Center"/>
+   <ComboBox x:Name="Mode" SelectedValuePath="Tag" Width="142" IsEnabled="False" Margin="0,0,12,0">
+    <ComboBoxItem Content="Одна книга" Tag="{x:Static core:ComicExportMode.SingleBook}"/>
+    <ComboBoxItem Content="По томам" Tag="{x:Static core:ComicExportMode.ByVolume}"/>
+    <ComboBoxItem Content="По главам" Tag="{x:Static core:ComicExportMode.ByChapter}"/>
+   </ComboBox>
+   <TextBlock x:Name="SelectionCount" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center"/>
+  </WrapPanel>
+  <StackPanel Grid.Row="4" Margin="0,12,0,0">
+   <TextBlock x:Name="Status" TextWrapping="Wrap" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,6"/>
+   <DockPanel LastChildFill="False">
+    <Button x:Name="Retry" Content="Повторить" Click="OnRetry" Visibility="Collapsed" Margin="0,0,6,0"/>
+    <Button x:Name="ReadInBrowser" Content="Открыть через браузер" Click="OnReadInBrowser"
+            Visibility="Collapsed" Margin="0,0,6,0"/>
+    <Button x:Name="Save" DockPanel.Dock="Right" Content="Сохранить" Style="{StaticResource PrimaryButton}"
+            Click="OnSave" IsEnabled="False" Margin="6,0,0,0"/>
+    <Button DockPanel.Dock="Right" Content="Отмена" IsCancel="True" Margin="0"/>
+   </DockPanel>
+  </StackPanel>
+ </Grid>
+</Window>
