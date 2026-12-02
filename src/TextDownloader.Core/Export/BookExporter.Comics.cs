@@ -6,28 +6,33 @@ namespace TextDownloader.Core;
 
 public static partial class BookExporter
 {
-    private sealed record ComicArchiveEntry(string Name, ComicPage Page);
+    private sealed record ComicArchiveImage(string Id, string Href, string CbzPath, ComicPage Page);
 
-    private static IReadOnlyList<ComicArchiveEntry> SnapshotComic(BookDocument book,
+    private static ContentSection[] SnapshotComic(BookDocument book,
         IReadOnlyList<ComicChapter> chapters, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(book.Title) || book.PageCount < 1 || chapters.Count == 0)
             throw new InvalidDataException("Нельзя экспортировать пустой или незавершённый комикс.");
         VerifySource(book.SourceUrl);
+        VerifyText([book.Title, book.Author ?? ""], token);
 
         int chapterDigits = Math.Max(4, chapters.Count.ToString(CultureInfo.InvariantCulture).Length);
-        var entries = new List<ComicArchiveEntry>();
-        for (int chapterIndex = 0; chapterIndex < chapters.Count; chapterIndex++)
+        var sections = new ContentSection[chapters.Count];
+        long pageCount = 0;
+        for (int chapterIndex = 0; chapterIndex < sections.Length; chapterIndex++)
         {
             token.ThrowIfCancellationRequested();
             var chapter = chapters[chapterIndex];
             if (chapter is null || string.IsNullOrWhiteSpace(chapter.Title) || chapter.Pages is not { Count: > 0 })
                 throw new InvalidDataException("Глава комикса должна содержать название и изображения.");
             VerifySource(chapter.SourceUrl);
+            VerifyText([chapter.Title], token);
 
-            string directory = NumberForArchive(chapterIndex + 1, chapterDigits);
+            string chapterNumber = NumberForArchive(chapterIndex + 1, chapterDigits);
+            string sectionId = "chapter" + chapterNumber;
             int pageDigits = Math.Max(6, chapter.Pages.Count.ToString(CultureInfo.InvariantCulture).Length);
-            for (int pageIndex = 0; pageIndex < chapter.Pages.Count; pageIndex++)
+            var images = new ComicArchiveImage[chapter.Pages.Count];
+            for (int pageIndex = 0; pageIndex < images.Length; pageIndex++)
             {
                 token.ThrowIfCancellationRequested();
                 var page = chapter.Pages[pageIndex];
@@ -42,57 +47,72 @@ public static partial class BookExporter
                     "image/webp" => ".webp",
                     _ => throw new InvalidDataException("Неизвестный формат изображения комикса."),
                 };
-                string number = NumberForArchive(pageIndex + 1, pageDigits);
-                entries.Add(new ComicArchiveEntry(directory + "/" + number + extension, page));
+                string pageNumber = NumberForArchive(pageIndex + 1, pageDigits);
+                string fileName = pageNumber + extension;
+                images[pageIndex] = new ComicArchiveImage($"image-{chapterNumber}-{pageNumber}",
+                    $"images/{sectionId}/{fileName}", $"{chapterNumber}/{fileName}", page);
             }
+            pageCount += images.Length;
+            sections[chapterIndex] = new ContentSection(sectionId, sectionId + ".xhtml", chapter.Title, chapter.SourceUrl, [], images);
         }
-        if (entries.Count != book.PageCount)
+        if (pageCount != book.PageCount)
             throw new InvalidDataException("Число изображений в главах не соответствует числу страниц комикса.");
-        return entries;
+        return sections;
     }
 
     private static string NumberForArchive(int number, int digits) =>
         number.ToString(CultureInfo.InvariantCulture).PadLeft(digits, '0');
 
-    private static async Task WriteCbzAsync(string path, IReadOnlyList<ComicArchiveEntry> entries, CancellationToken token)
+    private static async Task WriteCbzAsync(string path, IReadOnlyList<ComicArchiveImage> images, CancellationToken token)
     {
         await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
             bufferSize: 81920, FileOptions.Asynchronous);
         using (var zip = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true, Utf8))
         {
-            foreach (var entry in entries)
-            {
-                token.ThrowIfCancellationRequested();
-                await using var image = new FileStream(entry.Page.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                    bufferSize: 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                if (image.Length != entry.Page.Length)
-                    throw new InvalidDataException("Размер изображения изменился после загрузки страницы.");
-                await using var target = zip.CreateEntry(entry.Name, CompressionLevel.NoCompression).Open();
-                await image.CopyToAsync(target, token).ConfigureAwait(false);
-            }
+            foreach (var image in images)
+                await WriteComicImageAsync(zip, image.CbzPath, image.Page, token).ConfigureAwait(false);
         }
         token.ThrowIfCancellationRequested();
         file.Flush(flushToDisk: true);
     }
 
-    private static async Task ValidateCbzAsync(string path, IReadOnlyList<ComicArchiveEntry> expected, CancellationToken token)
+    private static async Task ValidateCbzAsync(string path, IReadOnlyList<ComicArchiveImage> images, CancellationToken token)
     {
         await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: 81920, FileOptions.Asynchronous);
         using var zip = new ZipArchive(file, ZipArchiveMode.Read);
-        if (zip.Entries.Count != expected.Count)
+        if (zip.Entries.Count != images.Count)
             throw new InvalidDataException("Архив CBZ содержит неверное число страниц.");
-        for (int index = 0; index < expected.Count; index++)
+        for (int i = 0; i < images.Count; i++)
         {
             token.ThrowIfCancellationRequested();
-            var entry = zip.Entries[index];
-            var source = expected[index];
-            if (entry.FullName != source.Name || entry.Length != source.Page.Length)
-                throw new InvalidDataException("Неверный порядок или размер страниц в архиве CBZ.");
-            await using var image = entry.Open();
-            byte[] hash = await SHA256.HashDataAsync(image, token).ConfigureAwait(false);
-            if (!Convert.ToHexString(hash).Equals(source.Page.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Изображение в архиве CBZ не прошло проверку целостности.");
+            var entry = zip.Entries[i];
+            var image = images[i];
+            if (entry.FullName != image.CbzPath)
+                throw new InvalidDataException("Неверный порядок страниц в архиве CBZ.");
+            await ValidateComicImageAsync(entry, image.Page, token).ConfigureAwait(false);
         }
+    }
+
+    private static async Task WriteComicImageAsync(ZipArchive zip, string path, ComicPage page, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        await using var source = new FileStream(page.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        if (source.Length != page.Length)
+            throw new InvalidDataException("Размер изображения изменился после загрузки страницы.");
+        await using var target = zip.CreateEntry(path, CompressionLevel.NoCompression).Open();
+        await source.CopyToAsync(target, token).ConfigureAwait(false);
+    }
+
+    private static async Task ValidateComicImageAsync(ZipArchiveEntry? entry, ComicPage page, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (entry is null || entry.Length != page.Length)
+            throw new InvalidDataException("В архиве отсутствует изображение страницы нужного размера.");
+        await using var source = entry.Open();
+        byte[] hash = await SHA256.HashDataAsync(source, token).ConfigureAwait(false);
+        if (!Convert.ToHexString(hash).Equals(page.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Изображение в архиве не прошло проверку целостности.");
     }
 }

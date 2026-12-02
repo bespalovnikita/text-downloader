@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -65,30 +64,27 @@ internal static class MangaLibTests
             .Select(page => Convert.ToHexString(File.ReadAllBytes(page.FilePath))));
 
         string output = Path.Combine(folder.Path, "output");
-        string first = (await BookExporter.ExportAsync(book, output, BookFormat.Both, CancellationToken.None)).Single();
-        Equal(".cbz", Path.GetExtension(first));
-        byte[] firstBytes = await File.ReadAllBytesAsync(first);
-        using (var zip = ZipFile.OpenRead(first))
-        {
-            Sequence(new[] { "0001/000001.png", "0001/000002.png", "0002/000001.png", "0003/000001.png" },
-                zip.Entries.Select(entry => entry.FullName));
-            for (int i = 0; i < Pngs.Length; i++)
-            {
-                using var image = zip.Entries[i].Open();
-                using var bytes = new MemoryStream();
-                await image.CopyToAsync(bytes);
-                Sequence(Pngs[i], bytes.ToArray());
-            }
-        }
+        var images = Pngs.Select(bytes => ("image/png", bytes)).ToArray();
+        var first = await BookExporter.ExportAsync(book, output, BookFormat.Both, CancellationToken.None);
+        await ChapterExportTests.VerifyComicExportsAsync(first, book, images);
+        var firstBytes = first.ToDictionary(path => path, File.ReadAllBytes);
 
-        string second = (await BookExporter.ExportAsync(book, output, BookFormat.Fb2, CancellationToken.None)).Single();
-        Equal(".cbz", Path.GetExtension(second));
-        Check(first != second, "Repeat CBZ publication overwrote the first result.");
-        Sequence(firstBytes, await File.ReadAllBytesAsync(first));
+        string occupied = Path.ChangeExtension(first[1], null) + " (2).cbz";
+        const string sentinel = "Existing archive";
+        await File.WriteAllTextAsync(occupied, sentinel);
+        var second = await BookExporter.ExportAsync(book, output, BookFormat.Fb2, CancellationToken.None);
+        await ChapterExportTests.VerifyComicExportsAsync(second, book, images);
+        var third = await BookExporter.ExportAsync(book, output, BookFormat.Epub, CancellationToken.None);
+        await ChapterExportTests.VerifyComicExportsAsync(third, book, images);
+        var published = first.Concat(second).Concat(third).ToArray();
+        Equal(6, published.Distinct().Count());
+        Equal(sentinel, await File.ReadAllTextAsync(occupied));
+        foreach (var original in firstBytes)
+            Sequence(original.Value, await File.ReadAllBytesAsync(original.Key));
         await File.WriteAllBytesAsync(chapters[0].Pages[0].FilePath, Pngs[1]);
         await ThrowsAsync<InvalidDataException>(() => BookExporter.ExportAsync(book, output, BookFormat.Epub, CancellationToken.None));
-        Sequence(new[] { first, second }.Order(), Directory.GetFiles(output).Order());
-        Check(!Directory.EnumerateDirectories(output).Any(), "CBZ export left staging directories.");
+        Sequence(published.Append(occupied).Order(), Directory.GetFiles(output).Order());
+        Check(!Directory.EnumerateDirectories(output).Any(), "Comic export left staging directories.");
     }
 
     public static async Task RejectForeignOrIncompleteAsync()

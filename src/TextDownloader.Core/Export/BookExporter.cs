@@ -46,29 +46,28 @@ public static partial class BookExporter
         var files = new List<StagedFile>();
         try
         {
+            if (comic is not null || format is BookFormat.Epub or BookFormat.Both)
+            {
+                string path = Path.Combine(stage, "book.epub");
+                var sections = comic ?? ContentSections(book);
+                await WriteEpubAsync(path, book, sections, token).ConfigureAwait(false);
+                await ValidateEpubAsync(path, book, sections, token).ConfigureAwait(false);
+                files.Add(await StagedFile.CreateAsync(path, ".epub", token).ConfigureAwait(false));
+            }
             if (comic is not null)
             {
                 string path = Path.Combine(stage, "book.cbz");
-                await WriteCbzAsync(path, comic, token).ConfigureAwait(false);
-                await ValidateCbzAsync(path, comic, token).ConfigureAwait(false);
+                var images = comic.SelectMany(section => section.Images ?? []).ToArray();
+                await WriteCbzAsync(path, images, token).ConfigureAwait(false);
+                await ValidateCbzAsync(path, images, token).ConfigureAwait(false);
                 files.Add(await StagedFile.CreateAsync(path, ".cbz", token).ConfigureAwait(false));
             }
-            else
+            else if (format is BookFormat.Fb2 or BookFormat.Both)
             {
-                if (format is BookFormat.Epub or BookFormat.Both)
-                {
-                    string path = Path.Combine(stage, "book.epub");
-                    WriteEpub(path, book, token);
-                    ValidateEpub(path, book, token);
-                    files.Add(await StagedFile.CreateAsync(path, ".epub", token).ConfigureAwait(false));
-                }
-                if (format is BookFormat.Fb2 or BookFormat.Both)
-                {
-                    string path = Path.Combine(stage, "book.fb2");
-                    WriteFb2(path, book, token);
-                    ValidateFb2(path, book, token);
-                    files.Add(await StagedFile.CreateAsync(path, ".fb2", token).ConfigureAwait(false));
-                }
+                string path = Path.Combine(stage, "book.fb2");
+                WriteFb2(path, book, token);
+                ValidateFb2(path, book, token);
+                files.Add(await StagedFile.CreateAsync(path, ".fb2", token).ConfigureAwait(false));
             }
             token.ThrowIfCancellationRequested();
             await PublicationGate.WaitAsync(token).ConfigureAwait(false);
@@ -137,7 +136,8 @@ public static partial class BookExporter
         }
     }
 
-    private sealed record ContentSection(string Id, string Href, string Title, Uri? SourceUrl, IReadOnlyList<string> Paragraphs);
+    private sealed record ContentSection(string Id, string Href, string Title, Uri? SourceUrl,
+        IReadOnlyList<string> Paragraphs, ComicArchiveImage[]? Images = null);
 
     private static ContentSection[] ContentSections(BookDocument book) => book.Chapters is null
         ? [new("text", "text.xhtml", "Текст рассказа", null, book.Paragraphs)]
@@ -246,17 +246,17 @@ public static partial class BookExporter
         document.Save(writer);
     }
 
-    private static void WriteEpub(string path, BookDocument book, CancellationToken token)
+    private static async Task WriteEpubAsync(string path, BookDocument book, ContentSection[] sections, CancellationToken token)
     {
         string uid = Identifier(book);
+        bool hasChapters = book.Chapters is not null || book.ComicChapters is not null;
         XElement P(string value) => new(Html + "p", value);
         var titleBody = new List<object> { new XElement(Html + "h1", book.Title) };
         if (!string.IsNullOrWhiteSpace(book.Author)) titleBody.Add(P(book.Author));
         titleBody.Add(new XElement(Html + "p", "Источник: ", new XElement(Html + "a",
             new XAttribute("href", book.SourceUrl.AbsoluteUri), book.SourceUrl.AbsoluteUri)));
         titleBody.Add(P($"Загружено страниц источника: {book.PageCount}"));
-        var sections = ContentSections(book);
-        if (book.Chapters is not null) titleBody.Add(P($"Глав: {sections.Length}"));
+        if (hasChapters) titleBody.Add(P($"Глав: {sections.Length}"));
         var metadata = new XElement(Opf + "metadata", new XAttribute(XNamespace.Xmlns + "dc", Dc.NamespaceName),
             new XElement(Dc + "identifier", new XAttribute("id", "book-id"), uid),
             new XElement(Dc + "title", book.Title), new XElement(Dc + "language", "ru"),
@@ -264,23 +264,25 @@ public static partial class BookExporter
         if (!string.IsNullOrWhiteSpace(book.Author)) metadata.Add(new XElement(Dc + "creator", book.Author));
         metadata.Add(new XElement(Opf + "meta", new XAttribute("property", "dcterms:modified"),
             DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)));
+        if (book.ComicChapters is not null)
+            metadata.Add(new XElement(Opf + "meta", new XAttribute("property", "rendition:flow"), "scrolled-continuous"));
         XElement Item(string id, string href, string type, string? properties = null) => new(Opf + "item",
             new XAttribute("id", id), new XAttribute("href", href), new XAttribute("media-type", type),
             properties is null ? null : new XAttribute("properties", properties));
         var manifest = new XElement(Opf + "manifest", Item("title", "title.xhtml", "application/xhtml+xml"),
             sections.Select(section => Item(section.Id, section.Href, "application/xhtml+xml")),
-            Item("nav", "nav.xhtml", "application/xhtml+xml", "nav"), Item("ncx", "toc.ncx", "application/x-dtbncx+xml"));
+            Item("nav", "nav.xhtml", "application/xhtml+xml", "nav"), Item("ncx", "toc.ncx", "application/x-dtbncx+xml"),
+            sections.SelectMany(section => section.Images ?? []).Select(image => Item(image.Id, image.Href, image.Page.MediaType)));
         var spine = new XElement(Opf + "spine", new XAttribute("toc", "ncx"),
             new XElement(Opf + "itemref", new XAttribute("idref", "title")));
         // Multi-part books expose their chapter list in ordinary reading order,
         // as well as through the reader's EPUB/NCX navigation controls.
-        if (book.Chapters is not null) spine.Add(new XElement(Opf + "itemref", new XAttribute("idref", "nav")));
+        if (hasChapters) spine.Add(new XElement(Opf + "itemref", new XAttribute("idref", "nav")));
         spine.Add(sections.Select(section => new XElement(Opf + "itemref", new XAttribute("idref", section.Id))));
         var package = new XDocument(new XElement(Opf + "package", new XAttribute("version", "3.0"),
             new XAttribute("unique-identifier", "book-id"), metadata, manifest, spine));
-        var navigationSections = book.Chapters is null
-            ? new[] { new ContentSection("title", "title.xhtml", book.Title, null, Array.Empty<string>()) }.Concat(sections).ToArray()
-            : sections;
+        var navigationSections = hasChapters ? sections
+            : new[] { new ContentSection("title", "title.xhtml", book.Title, null, Array.Empty<string>()) }.Concat(sections).ToArray();
         var navigation = HtmlDocument("Оглавление", new XElement(Html + "nav", new XAttribute(Epub + "type", "toc"),
             new XAttribute("id", "toc"), new XElement(Html + "h1", "Оглавление"),
             new XElement(Html + "ol", navigationSections.Select(section => new XElement(Html + "li",
@@ -298,7 +300,8 @@ public static partial class BookExporter
         var container = new XDocument(new XElement(Container + "container", new XAttribute("version", "1.0"),
             new XElement(Container + "rootfiles", new XElement(Container + "rootfile", new XAttribute("full-path", "EPUB/package.opf"),
                 new XAttribute("media-type", "application/oebps-package+xml")))));
-        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        await using var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            bufferSize: 81920, FileOptions.Asynchronous);
         using (var zip = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true, Utf8))
         {
             using (var mime = zip.CreateEntry("mimetype", CompressionLevel.NoCompression).Open())
@@ -326,10 +329,20 @@ public static partial class BookExporter
                     token.ThrowIfCancellationRequested();
                     text.Add(P(paragraph));
                 }
+                var images = section.Images ?? [];
+                for (int index = 0; index < images.Length; index++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    text.Add(new XElement(Html + "img", new XAttribute("src", images[index].Href),
+                        new XAttribute("alt", $"Страница {index + 1}"),
+                        new XAttribute("style", "display:block;max-width:100%;height:auto;margin:0 auto")));
+                }
                 var document = HtmlDocument(section.Title, text);
                 if (section.SourceUrl is not null) document.Root!.Element(Html + "head")!.Add(new XElement(Html + "meta",
                     new XAttribute("name", "dc.source"), new XAttribute("content", section.SourceUrl.AbsoluteUri)));
                 Add("EPUB/" + section.Href, document);
+                foreach (var image in images)
+                    await WriteComicImageAsync(zip, "EPUB/" + image.Href, image.Page, token).ConfigureAwait(false);
             }
         }
         file.Flush(flushToDisk: true);
@@ -375,7 +388,7 @@ public static partial class BookExporter
         return XDocument.Load(reader, LoadOptions.PreserveWhitespace);
     }
 
-    private static void ValidateEpub(string path, BookDocument book, CancellationToken token)
+    private static async Task ValidateEpubAsync(string path, BookDocument book, ContentSection[] sections, CancellationToken token)
     {
         using (var file = File.OpenRead(path))
         using (var reader = new BinaryReader(file))
@@ -387,10 +400,24 @@ public static partial class BookExporter
             if (reader.ReadUInt16() != 8 || reader.ReadUInt16() != 0)
                 throw new InvalidDataException("Некорректный EPUB mimetype.");
         }
-        using var zip = ZipFile.OpenRead(path);
-        var sections = ContentSections(book);
-        var expectedFiles = new[] { "mimetype", "META-INF/container.xml", "EPUB/package.opf", "EPUB/nav.xhtml", "EPUB/toc.ncx", "EPUB/title.xhtml" }
-            .Concat(sections.Select(section => "EPUB/" + section.Href)).ToHashSet(StringComparer.Ordinal);
+        await using var archive = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: 81920, FileOptions.Asynchronous);
+        using var zip = new ZipArchive(archive, ZipArchiveMode.Read);
+        bool hasChapters = book.Chapters is not null || book.ComicChapters is not null;
+        var expectedManifest = new Dictionary<string, (string Href, string MediaType)>(StringComparer.Ordinal)
+        {
+            ["title"] = ("title.xhtml", "application/xhtml+xml"),
+            ["nav"] = ("nav.xhtml", "application/xhtml+xml"),
+            ["ncx"] = ("toc.ncx", "application/x-dtbncx+xml")
+        };
+        foreach (var section in sections)
+        {
+            expectedManifest.Add(section.Id, (section.Href, "application/xhtml+xml"));
+            foreach (var image in section.Images ?? [])
+                expectedManifest.Add(image.Id, (image.Href, image.Page.MediaType));
+        }
+        var expectedFiles = new[] { "mimetype", "META-INF/container.xml", "EPUB/package.opf" }
+            .Concat(expectedManifest.Values.Select(item => "EPUB/" + item.Href)).ToHashSet(StringComparer.Ordinal);
         if (zip.Entries.Count != expectedFiles.Count || zip.Entries[0].FullName != "mimetype" ||
             !expectedFiles.SetEquals(zip.Entries.Select(entry => entry.FullName)))
             throw new InvalidDataException("Неверный состав EPUB.");
@@ -406,18 +433,14 @@ public static partial class BookExporter
             throw new InvalidDataException("Неверный путь EPUB package.");
         var package = Read("EPUB/package.opf");
         var manifest = package.Descendants(Opf + "item").ToDictionary(item => item.Attribute("id")!.Value);
-        var expectedManifest = new Dictionary<string, string>(StringComparer.Ordinal)
-            { ["title"] = "title.xhtml", ["nav"] = "nav.xhtml", ["ncx"] = "toc.ncx" };
-        foreach (var section in sections) expectedManifest.Add(section.Id, section.Href);
         if (package.Root?.Attribute("version")?.Value != "3.0" || manifest.Count != expectedManifest.Count ||
-            expectedManifest.Any(item => !manifest.TryGetValue(item.Key, out var actual) || actual.Attribute("href")?.Value != item.Value))
+            expectedManifest.Any(item => !manifest.TryGetValue(item.Key, out var actual) ||
+                actual.Attribute("href")?.Value != item.Value.Href || actual.Attribute("media-type")?.Value != item.Value.MediaType))
             throw new InvalidDataException("Неверный EPUB manifest.");
-        foreach (var item in manifest.Values)
-            if (zip.GetEntry("EPUB/" + item.Attribute("href")?.Value) is null) throw new InvalidDataException("EPUB manifest ссылается на отсутствующий файл.");
-        var expectedSpine = new[] { "title" }.Concat(book.Chapters is null ? Array.Empty<string>() : new[] { "nav" })
+        var expectedSpine = new[] { "title" }.Concat(hasChapters ? new[] { "nav" } : Array.Empty<string>())
             .Concat(sections.Select(section => section.Id));
         if (!package.Descendants(Opf + "itemref").Select(item => item.Attribute("idref")?.Value).SequenceEqual(expectedSpine) ||
-            manifest["nav"].Attribute("properties")?.Value != "nav" || manifest["ncx"].Attribute("media-type")?.Value != "application/x-dtbncx+xml")
+            manifest["nav"].Attribute("properties")?.Value != "nav")
             throw new InvalidDataException("Неверный порядок EPUB spine или оглавления.");
         if (package.Descendants(Dc + "title").Single().Value != book.Title ||
             package.Descendants(Dc + "source").Single().Value != book.SourceUrl.AbsoluteUri ||
@@ -426,9 +449,11 @@ public static partial class BookExporter
             !package.Descendants(Dc + "creator").Select(author => author.Value).SequenceEqual(
                 string.IsNullOrWhiteSpace(book.Author) ? Array.Empty<string>() : new[] { book.Author }))
             throw new InvalidDataException("EPUB не сохранил метаданные книги.");
-        var expectedNavigation = book.Chapters is null
-            ? new[] { new ContentSection("title", "title.xhtml", book.Title, null, Array.Empty<string>()) }.Concat(sections).ToArray()
-            : sections;
+        if (book.ComicChapters is not null && package.Descendants(Opf + "meta")
+                .SingleOrDefault(meta => meta.Attribute("property")?.Value == "rendition:flow")?.Value != "scrolled-continuous")
+            throw new InvalidDataException("EPUB не сохранил режим прокрутки комикса.");
+        var expectedNavigation = hasChapters ? sections
+            : new[] { new ContentSection("title", "title.xhtml", book.Title, null, Array.Empty<string>()) }.Concat(sections).ToArray();
         var nav = Read("EPUB/nav.xhtml");
         var links = nav.Descendants(Html + "a").ToArray();
         var toc = nav.Descendants(Html + "nav").Single();
@@ -459,9 +484,16 @@ public static partial class BookExporter
                 (document.Root.Element(Html + "head")?.Elements(Html + "meta").Single(meta => meta.Attribute("name")?.Value == "dc.source").Attribute("content")?.Value != section.SourceUrl.AbsoluteUri ||
                  content.Element(Html + "header")?.Element(Html + "a")?.Attribute("href")?.Value != section.SourceUrl.AbsoluteUri))
                 throw new InvalidDataException("EPUB не сохранил исходную ссылку главы.");
+            var images = section.Images ?? [];
+            if (!document.Descendants(Html + "img").Select(image => image.Attribute("src")?.Value)
+                    .SequenceEqual(images.Select(image => image.Href)))
+                throw new InvalidDataException("EPUB не сохранил порядок и полноту изображений главы.");
+            foreach (var image in images)
+                await ValidateComicImageAsync(zip.GetEntry("EPUB/" + image.Href), image.Page, token).ConfigureAwait(false);
             fullText.AddRange(paragraphs);
         }
-        if (Read("EPUB/title.xhtml").Descendants(Html + "h1").Single().Value != book.Title || !fullText.SequenceEqual(book.Paragraphs))
+        if (Read("EPUB/title.xhtml").Descendants(Html + "h1").Single().Value != book.Title ||
+            book.ComicChapters is null && !fullText.SequenceEqual(book.Paragraphs))
             throw new InvalidDataException("EPUB не сохранил полный исходный текст.");
     }
 

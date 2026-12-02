@@ -99,7 +99,7 @@
     <Label Content="Формат текста" Target="{Binding ElementName=FormatCombo}" Padding="0,0,8,0" VerticalAlignment="Center"/>
     <ComboBox x:Name="FormatCombo" Grid.Column="1" SelectedValuePath="Tag"
               SelectedValue="{Binding Format,Mode=TwoWay}" IsEnabled="{Binding CanEditSettings}"
-              ToolTip="Манга, манхва и комиксы сохраняются в CBZ автоматически.">
+              ToolTip="Манга, манхва и комиксы автоматически сохраняются в EPUB и CBZ.">
      <ComboBoxItem Tag="{x:Static core:BookFormat.Both}" Content="EPUB + FB2"/>
      <ComboBoxItem Tag="{x:Static core:BookFormat.Epub}" Content="EPUB"/>
      <ComboBoxItem Tag="{x:Static core:BookFormat.Fb2}" Content="FB2"/>

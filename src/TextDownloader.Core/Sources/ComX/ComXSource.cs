@@ -52,8 +52,8 @@ public sealed class ComXSource : IBookStorySource
     public bool CanReadInBrowser(Uri uri) => CanHandle(uri);
     public StorySourceInfo Describe(Uri uri) => new(SourceName);
     public string DescribePreview(StoryPage page) => page.NextUrl is null
-        ? "Выбранная глава будет сохранена в архив CBZ."
-        : "Выбранная глава и следующие за ней главы будут сохранены в один архив CBZ.";
+        ? "Выбранная глава будет сохранена в EPUB и CBZ."
+        : "Выбранная глава и следующие за ней главы будут сохранены в EPUB с оглавлением и в CBZ.";
 
     public async Task<StoryPage> GetPageAsync(Uri uri, bool confirmAdult, CancellationToken cancellationToken)
     {
@@ -119,7 +119,7 @@ public sealed class ComXSource : IBookStorySource
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        progress?.Report(new DownloadProgress(completed, completed, "Страницы проверены. Подготавливаем архив CBZ."));
+        progress?.Report(new DownloadProgress(completed, completed, "Страницы проверены. Подготавливаем EPUB и CBZ."));
         return new BookDocument(title!, null, first, [], completed) { ComicChapters = chapters.AsReadOnly() };
     }
 

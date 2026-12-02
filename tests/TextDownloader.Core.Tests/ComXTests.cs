@@ -1,5 +1,5 @@
-using System.IO.Compression;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using TextDownloader.Core;
@@ -14,18 +14,22 @@ internal static class ComXTests
     private static readonly Uri Catalog = new($"https://com-x.life/{NewsId}-example-comic.html");
     private static readonly Uri OtherChapter = new($"https://com-x.life/reader/{NewsId}/{ChapterId + 1}");
     private static readonly Uri LaterChapter = new($"https://com-x.life/reader/{NewsId}/{LaterChapterId}");
-    private static readonly string[] ImagePaths = [$"{NewsId}/{ChapterId}/b.png", $"{NewsId}/{ChapterId}/a.png"];
+    private static readonly string[] ImagePaths = [$"{NewsId}/{ChapterId}/b.jpg", $"{NewsId}/{ChapterId}/a.jpg"];
     private static readonly Uri[] ImageUrls = ImagePaths.Select(path => new Uri("https://img.com-x.life/comix/" + path)).ToArray();
     private static readonly Uri[] FallbackImageUrls = ImagePaths.Select(path => new Uri("https://rus.com-x.life/comix/" + path)).ToArray();
     private static readonly string LaterImagePath = $"{NewsId}/{LaterChapterId}/b.png";
     private static readonly Uri LaterImageUrl = new("https://img.com-x.life/comix/" + LaterImagePath);
     private static readonly byte[] LaterPng = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoYmAAAAGKAINfSy7TAAAAAElFTkSuQmCC");
-    private static readonly byte[][] Pngs = new[]
-    {
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQZGAAAABPABoSAV74AAAAAElFTkSuQmCC",
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwY2AAAADWAEfF6ng8AAAAAElFTkSuQmCC",
-    }.Select(Convert.FromBase64String).ToArray();
+    private static readonly (string MediaType, byte[] Bytes)[] Images =
+    [
+        ("image/jpeg", Convert.FromBase64String(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/" +
+            "2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAEDASIAAhEBAxEB/" +
+            "8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/" +
+            "9oADAMBAAIRAxEAPwCXgAF7f//Z")),
+        ("image/webp", Convert.FromBase64String("UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoBAAIAAUAmJaACdLoAA5gA/vW4f/wG6+LaZf/k2X/k2X/k2X/JOAAA")),
+    ];
 
     public static async Task PreviewAndExportAsync()
     {
@@ -65,23 +69,14 @@ internal static class ComXTests
         Equal(2, chapter.Pages.Count);
         Check(book.Title.Contains(Title, StringComparison.Ordinal), "Export lost the comic title.");
         Sequence(FallbackImageUrls.Prepend(ImageUrls[0]).Prepend(Source), handler.Calls);
-        await VerifyArchiveAsync(book, Path.Combine(folder.Path, "output"),
-            ["0001/000001.png", "0001/000002.png"], Pngs);
+        await VerifyExportAsync(book, Path.Combine(folder.Path, "output"), Images);
     }
 
-    private static async Task VerifyArchiveAsync(BookDocument book, string output, string[] entries, byte[][] images)
+    private static async Task VerifyExportAsync(BookDocument book, string output,
+        IReadOnlyList<(string MediaType, byte[] Bytes)> images)
     {
-        string file = (await BookExporter.ExportAsync(book, output, BookFormat.Both, CancellationToken.None)).Single();
-        Equal(".cbz", Path.GetExtension(file));
-        using var zip = ZipFile.OpenRead(file);
-        Sequence(entries, zip.Entries.Select(entry => entry.FullName));
-        for (int i = 0; i < images.Length; i++)
-        {
-            using var image = zip.Entries[i].Open();
-            using var bytes = new MemoryStream();
-            await image.CopyToAsync(bytes);
-            Sequence(images[i], bytes.ToArray());
-        }
+        var files = await BookExporter.ExportAsync(book, output, BookFormat.Both, CancellationToken.None);
+        await ChapterExportTests.VerifyComicExportsAsync(files, book, images);
     }
 
     public static async Task FollowingChaptersAsync()
@@ -116,8 +111,7 @@ internal static class ComXTests
         Sequence(new[] { Source, LaterChapter }, chapters.Select(chapter => chapter.SourceUrl));
         Sequence(new[] { Source, LaterChapter }, browser.Calls);
         Sequence(new[] { LaterImageUrl }, recovered.Calls);
-        await VerifyArchiveAsync(book, Path.Combine(folder.Path, "output"),
-            ["0001/000001.png", "0001/000002.png", "0002/000001.png"], [Pngs[0], Pngs[1], LaterPng]);
+        await VerifyExportAsync(book, Path.Combine(folder.Path, "output"), [Images[0], Images[1], ("image/png", LaterPng)]);
     }
 
     public static async Task RejectChapterNavigationAsync()
@@ -299,8 +293,9 @@ internal static class ComXTests
             int index = Array.IndexOf(ImageUrls, uri);
             if (RejectFirstPrimaryImage && index < 0) index = Array.IndexOf(FallbackImageUrls, uri);
             Check(index >= 0, $"Unexpected Com-X request: {uri}");
-            var content = new ByteArrayContent(Pngs[index]);
-            if (IncorrectImageLength) content.Headers.ContentLength = Pngs[index].Length + 1;
+            var content = new ByteArrayContent(Images[index].Bytes);
+            content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+            if (IncorrectImageLength) content.Headers.ContentLength = Images[index].Bytes.Length + 1;
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content, RequestMessage = request });
         }
     }

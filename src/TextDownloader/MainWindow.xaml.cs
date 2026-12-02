@@ -473,8 +473,10 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                         var downloader = new StoryDownloader(source, cache);
                         BookDocument book = await downloader.DownloadAsync(url, confirmAdult, false, progress, token, recovery);
                         token.ThrowIfCancellationRequested();
-                        string exportFormat = book.ComicChapters is null ? format.ToString() : "CBZ";
-                        log.Report(new(DownloadLogLevel.Information, $"Записываем книгу в формате {exportFormat}."));
+                        string exportMessage = book.ComicChapters is null
+                            ? $"Записываем книгу в формате {format}."
+                            : "Записываем EPUB и CBZ.";
+                        log.Report(new(DownloadLogLevel.Information, exportMessage));
                         IReadOnlyList<string> files = await BookExporter.ExportAsync(book, directory, format, token);
                         if (markCache)
                         {
@@ -517,7 +519,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                         if (PreviewText.Length > 5000) PreviewText = PreviewText[..5000] + "…";
                         PreviewStatus = result.Book.ComicChapters is null
                             ? "Книга готова. Нажмите «Открыть книгу»."
-                            : "Файл CBZ готов. Нажмите «Открыть книгу».";
+                            : "EPUB и CBZ готовы. Оба файла доступны в истории.";
                     }
                 }
                 catch (OperationCanceledException)
